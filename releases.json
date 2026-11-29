@@ -4,6 +4,7 @@
     {
       "version": "0.1.63",
       "date": "2026-11-29",
+      "commit": "af2d46ba1b870b35887302725d2e89a78e2dacf3",
       "notes": [
         "Fixed \"Cannot read properties of null (reading 'classList')\" after choosing Trust key and connect on a machine's first connection; Hilait now connects right after you trust the key."
       ]

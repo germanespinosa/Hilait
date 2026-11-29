@@ -2,6 +2,13 @@
   "repo": "germanespinosa/Hilait",
   "releases": [
     {
+      "version": "0.1.63",
+      "date": "2026-11-29",
+      "notes": [
+        "Fixed \"Cannot read properties of null (reading 'classList')\" after choosing Trust key and connect on a machine's first connection; Hilait now connects right after you trust the key."
+      ]
+    },
+    {
       "version": "0.1.62",
       "date": "2026-11-27",
       "commit": "52dc22b16c45fdf73ba58f581088d6cd1982cad0",

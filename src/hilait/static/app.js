@@ -169,7 +169,8 @@
       const privilege = form.privilege?.value || 'legacy';
       const saved = secretKnown(profile, privilege === 'elevated');
       const button = form.querySelector('[type="submit"]'); button.disabled = true;
-      $('#connect-error').classList.add('hidden');
+      // After "Trust key and connect" this runs again with the connect dialog already replaced.
+      $('#connect-error')?.classList.add('hidden');
       try {
         const result = await api('/api/sessions', 'POST', {profile: profileId, privilege, ...(!saved ? {secret: form.secret.value} : {})});
         selectedProfile = profileId; selectedSession = result.session;

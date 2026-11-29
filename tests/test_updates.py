@@ -242,3 +242,11 @@ def test_updater_refreshes_itself_only_from_a_newer_copy(tmp_path, monkeypatch):
     shipped.write_text(f"UPDATER_VERSION = {UPDATER_VERSION + 1}\n# newer")
     updater.refresh_self()
     assert "newer" in target.read_text()
+
+
+def test_connect_retry_after_trusting_host_key_tolerates_closed_dialog():
+    # Trusting a new host key replaces the connect dialog, then retries the connection;
+    # the retry must not assume the connect dialog's error line still exists.
+    script = (Path(__file__).resolve().parents[1] / "src/hilait/static/app.js").read_text()
+    assert "$('#connect-error')?.classList.add('hidden')" in script
+    assert "$('#connect-error').classList" not in script

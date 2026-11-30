@@ -115,7 +115,7 @@ def register_agent_tools(mcp: MCPServer, call: Callable[[str, dict], Awaitable[A
     async def connections() -> list[dict]:
         return await call("connections", {})
 
-    @mcp.tool(description="Request a fresh SSH session for a detailed stated purpose (80–8000 characters). Include desired fileAccess: None, Remote, or LocalTransfers (Remote plus copies through a Hilait-managed transfer folder on the server). Request privilege=normal or elevated on machines with separate accounts; omit it for single-account machines. Elevated requires separate approval and stronger review. NO SHENANIGANS: activity is logged and reviewed; obfuscation or suspicious behavior may revoke access. When done, call release_access with closeConnection=true.")
+    @mcp.tool(description="Request a fresh SSH session for a detailed stated purpose (80–8000 characters). Include desired fileAccess: None, Remote, or LocalTransfers (Remote plus copies through a Hilait-managed transfer folder on the server). Request privilege=normal or elevated on machines with separate accounts; omit it for single-account machines. Elevated requires separate approval and stronger review. NO SHENANIGANS: activity is logged and reviewed; obfuscation or suspicious behavior may revoke access. The session closes after idleTimeoutMinutes (in the result; 0 = never) without any tool call from this agent, so poll terminal_read while a long command runs. When done, call release_access with closeConnection=true.")
     async def request_access(connection: str, purpose: str, fileAccess: str = "None", privilege: str | None = None) -> dict:
         return await call("request_access", locals())
 
@@ -127,7 +127,7 @@ def register_agent_tools(mcp: MCPServer, call: Callable[[str, dict], Awaitable[A
     async def release_access(access: str, closeConnection: bool = True) -> dict:
         return await call("release_access", locals())
 
-    @mcp.tool(description="Write exactly one of text or base64 bytes to the same visible interactive PTY the user sees. No newline is appended; end a command with \\r (Enter). Windows shells treat \\n as a continuation line. Read output from the returned cursor.")
+    @mcp.tool(description="Write exactly one of text or base64 bytes to the same visible interactive PTY the user sees. No newline is appended; end a command with \\r (Enter). Windows shells treat \\n as a continuation line. Read output from the returned cursor. For long commands keep polling terminal_read: the session closes after idleTimeoutMinutes without tool calls.")
     async def terminal_write(access: str, text: str | None = None, base64: str | None = None) -> dict:
         return await call("terminal_write", locals())
 

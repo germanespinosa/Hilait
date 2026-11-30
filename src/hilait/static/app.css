@@ -382,3 +382,7 @@ input[type="file"] { padding: 6px 8px; cursor: pointer; }
 input[type="file"]::file-selector-button { font: inherit; margin-right: 10px; padding: 4px 10px; color: var(--text); background: var(--button); border: 1px solid var(--line-strong); border-radius: var(--radius); cursor: pointer; }
 .key-choice > * + * { margin-top: 14px; }
 .release-pager { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 12px; }
+.pending-requests { display: grid; gap: 2px; width: 100%; height: auto; margin-top: 14px; padding: 8px 10px; text-align: left; color: var(--warning); background: var(--warning-soft); border: 1px solid var(--warning); border-radius: var(--radius); cursor: pointer; }
+.pending-requests.hidden { display: none; }
+.pending-requests strong, .pending-requests small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pending-requests small { font-weight: 500; }

@@ -6,8 +6,8 @@ lives, and the invariants that changes must preserve. The user-facing
 behaviour is documented in [README.md](../README.md); credential handling is
 documented in [CREDENTIAL_SECURITY.md](CREDENTIAL_SECURITY.md).
 
-*Last reviewed for package version **0.1.62** (transfer folder drop-in),
-2026-11-27.* Update this file
+*Last reviewed for package version **0.1.64** (pending requests, idle timeout reporting),
+2026-11-30.* Update this file
 whenever a change alters the architecture, an API, a stored file, or an
 invariant listed below.
 
@@ -295,8 +295,12 @@ States: `Pending → Approved ⇄ Paused → {Denied, Expired, Revoked, Closed}`
 2. If an active standing authorization exists for (agent, machine, tier)
    with a scope ≥ requested, it auto-approves.
 3. Otherwise the UI shows the request and ntfy (if enabled) sends
-   approve/deny links to `/approve/{grant_id}`. Pending requests expire after
-   10 minutes (checked lazily in `pending()`/`owned()`).
+   approve/deny links to `/approve/{grant_id}`. The live `request` event pops
+   the dialog; `renderPendingRequests()` in app.js also shows the
+   `#pending-requests` sidebar button and opens each unseen pending request
+   once when no dialog is open (requests made while no page was connected).
+   Pending requests expire after 10 minutes: lazily in `pending()`/`owned()`
+   and every 5 s via `expire_pending()` in `idle_loop`.
 4. Approval (`AgentRuntime.approve`) opens a **new** SSH session for that
    grant (never reuses or promotes one), re-validates permissions and
    `credential_revision` after the connection opens (race guard). For
@@ -308,7 +312,9 @@ States: `Pending → Approved ⇄ Paused → {Denied, Expired, Revoked, Closed}`
 5. Human controls: pause, takeover (sets `human_controlled`, pauses idle
    timer), resume, revoke (closes session).
 6. Agent finishes with `release_access(closeConnection=true)`.
-7. `idle_loop` closes sessions idle longer than the profile timeout.
+7. `idle_loop` closes sessions idle longer than the profile timeout (no
+   agent tool call; `owned(active=True)` refreshes `last_activity`). Agents
+   see the timeout as `idleTimeoutMinutes` in `request_access`/`access_status`.
 
 `AgentRuntime.owned(identity, grant_id, active=, files=, local=)` is the
 authorization gate for every operational tool; file operations re-run it as
@@ -563,7 +569,7 @@ hilait serve --open          # local run on http://127.0.0.1:8765
   `test_tiered_access`, `test_transfers`, `test_review`, `test_storage`,
   `test_security_storage`, `test_admin_auth`, `test_agent_enrollment`,
   `test_ntfy`, `test_lan`, `test_mcp`, `test_build_info`,
-  `test_profile_shell`, `test_uploaded_keys` (fixture accepts an optional
+  `test_profile_shell`, `test_pending_requests`, `test_uploaded_keys` (fixture accepts an optional
   authorized_keys path for key login).
 * Versioning: bump `version` in `pyproject.toml` **and** `__version__` in
   `src/hilait/__init__.py` together on each user-visible change (history

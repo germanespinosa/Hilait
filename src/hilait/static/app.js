@@ -54,6 +54,7 @@
     $('#workspace').dataset.view = selectedConnection() ? 'session' : state.profiles.length ? 'list' : 'welcome';
     const requestForm = $('#request-form');
     if (requestForm && !state.grants.some(grant => grant.access === requestForm.dataset.access && grant.state === 'Pending')) closeModal();
+    renderPendingRequests();
     const hasProfiles = state.profiles.length > 0;
     const ready = state.otpEnabled;
     $('#new-profile').disabled = !ready;
@@ -81,6 +82,20 @@
     }
     list.ondragover = event => { if (draggedMachine) event.preventDefault(); };
     list.ondrop = event => { event.preventDefault(); if (!draggedMachine || !dragPlaceholder) return; const ids = [...list.children].filter(el => el === dragPlaceholder || (el.classList.contains('machine') && el.dataset.id !== draggedMachine.id)).map(el => el === dragPlaceholder ? draggedMachine.id : el.dataset.id); const hidden = state.profiles.map(p => p.id).filter(id => !ids.includes(id)); action(async () => api('/api/profiles/order', 'POST', {ids: [...ids, ...hidden]})); };
+  }
+  // Requests made while this page was closed or reconnecting never got a live "request" event,
+  // so pending ones stay listed here and the oldest unseen one opens once when no dialog is open.
+  const shownRequests = new Set();
+  function renderPendingRequests() {
+    const pending = state.grants.filter(grant => grant.state === 'Pending').sort((a, b) => (a.requestedUtc || '').localeCompare(b.requestedUtc || ''));
+    const button = $('#pending-requests');
+    button.classList.toggle('hidden', pending.length === 0);
+    const first = pending[0];
+    button.innerHTML = first ? `<strong>${pending.length === 1 ? '1 access request waiting' : `${pending.length} access requests waiting`}</strong><small>${escaped(first.agent)} → ${escaped(first.connection)}${pending.length > 1 ? ' and more' : ''}</small>` : '';
+    button.title = first ? 'Review waiting access requests' : '';
+    button.onclick = () => { if (pending[0]) { shownRequests.add(pending[0].access); requestModal(pending[0]); } };
+    const unseen = pending.find(grant => !shownRequests.has(grant.access));
+    if (unseen && $('#modal-backdrop').classList.contains('hidden')) { shownRequests.add(unseen.access); requestModal(unseen); }
   }
   function renderSessions() {
     const list = $('#session-list'); list.innerHTML = '';
@@ -844,7 +859,7 @@
   async function exportLog(id){const response=await fetch(`/api/logs/${id}/export`,{headers:{Authorization:'Bearer '+token}});if(!response.ok){toast('Export failed',true);return;}const blob=await response.blob();const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=`hilait-${id}.json`;a.click();setTimeout(()=>URL.revokeObjectURL(url),5000);}
   function deleteLog(id){confirmDialog('Delete session log','Its recorded evidence and review will be permanently removed.','Delete log',()=>api(`/api/logs/${id}`,'DELETE'),showLogs);}
 
-  function eventStream(){eventsSocket?.close();const socket=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws/events`);eventsSocket=socket;socket.onopen=()=>socket.send(JSON.stringify({type:'auth',token}));socket.onmessage=async event=>{const data=JSON.parse(event.data);if(data.type==='state'){state=data.state;render();return;}if(data.type==='review_progress'){status(data.message);const line=$('#review-progress');if(line)line.textContent=data.message;return;}if(data.type==='sudo_request'){sudoModal(data.request);return;}await refresh();if(data.type==='agent_token_request') toast('Agent token request · Review in Settings → Agent Access');if(data.type.startsWith('agent_token_') && $('#modal .settings-nav button[data-tab="agents"]')?.classList.contains('active')) settingsTab('agents');if(data.type==='request'){const pending=state.grants.find(g=>g.access===data.grant.access&&g.state==='Pending');if(pending)requestModal(pending);}if(data.type==='session_opened'){selectedProfile=data.profile;selectedSession=data.session;render();}if(data.type==='access'&&data.grant.state==='Approved'&&data.grant.session){selectedProfile=data.grant.profile;selectedSession=data.grant.session;render();}};socket.onclose=e=>{if(eventsSocket!==socket)return;if(e.code===4401){login();return;}setTimeout(()=>{if(token)eventStream();},2500);};}
+  function eventStream(){eventsSocket?.close();const socket=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws/events`);eventsSocket=socket;socket.onopen=()=>socket.send(JSON.stringify({type:'auth',token}));socket.onmessage=async event=>{const data=JSON.parse(event.data);if(data.type==='state'){state=data.state;render();return;}if(data.type==='review_progress'){status(data.message);const line=$('#review-progress');if(line)line.textContent=data.message;return;}if(data.type==='sudo_request'){sudoModal(data.request);return;}await refresh();if(data.type==='agent_token_request') toast('Agent token request · Review in Settings → Agent Access');if(data.type.startsWith('agent_token_') && $('#modal .settings-nav button[data-tab="agents"]')?.classList.contains('active')) settingsTab('agents');if(data.type==='request'){const pending=state.grants.find(g=>g.access===data.grant.access&&g.state==='Pending');if(pending){shownRequests.add(pending.access);requestModal(pending);}}if(data.type==='session_opened'){selectedProfile=data.profile;selectedSession=data.session;render();}if(data.type==='access'&&data.grant.state==='Approved'&&data.grant.session){selectedProfile=data.grant.profile;selectedSession=data.grant.session;render();}};socket.onclose=e=>{if(eventsSocket!==socket)return;if(e.code===4401){login();return;}setTimeout(()=>{if(token)eventStream();},2500);};}
   async function login(){try{await refresh();$('#login').classList.add('hidden');$('#otp-login').classList.add('hidden');$('#workspace').classList.remove('hidden');eventStream();resumeUpdateWatch();if(pendingSettingsTab){const tab=pendingSettingsTab;pendingSettingsTab=null;settings(tab);}}catch(error){$('#workspace').classList.add('hidden');let otpEnabled=error.details?.detail?.code==='otp_required';if(!otpEnabled){try{otpEnabled=(await api('/api/auth/mode')).otp_enabled;}catch{}}if(otpEnabled){$('#login').classList.add('hidden');$('#otp-login').classList.remove('hidden');$('#otp-login-error').textContent='';let mode=null;try{mode=await api('/api/auth/mode');}catch{}const passkey=window.HilaitPasskey.offerSignIn(mode);$('#passkey-login').classList.toggle('hidden',!passkey);$('#otp-login-hint').textContent=passkey?'Or enter the code from your authenticator app.':'Enter the code from your authenticator app.';if(passkey)$('#passkey-login').focus();else $('#otp-login-code').focus();}else{$('#otp-login').classList.add('hidden');$('#login').classList.remove('hidden');$('#login-error').textContent=error.message;}}}
   $('#login-button').onclick=()=>{token=$('#login-token').value.trim();sessionStorage.setItem('hilait-token',token);login();};$('#login-token').onkeydown=e=>{if(e.key==='Enter')$('#login-button').click();};
   $('#passkey-login').onclick=async()=>{$('#otp-login-error').textContent='';const button=$('#passkey-login');button.disabled=true;try{token=await window.HilaitPasskey.signIn(rawApi);sessionStorage.setItem('hilait-token',token);await login();}catch(error){$('#otp-login-error').textContent=error.message;}finally{button.disabled=false;}};

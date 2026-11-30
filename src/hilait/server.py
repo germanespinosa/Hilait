@@ -1184,13 +1184,16 @@ async def run_agent_tool(runtime: Runtime, identity: dict, tool: str, payload: d
     agents, sessions, files = runtime.agents, runtime.sessions, runtime.files
     if tool == "connections":
         return agents.visible_connections(identity)
+    def access_view(grant) -> dict:
+        # Agents are told the idle timeout so a long-running command is polled rather than left unattended.
+        return {**grant.public(), "idleTimeoutMinutes": agents.idle_timeout_minutes(grant.profile_id),
+                "warning": ELEVATED_WARNING if grant.privilege == "elevated" else AGENT_WARNING}
     if tool == "request_access":
         grant = await agents.request(identity, payload["connection"], payload["purpose"],
                                      payload.get("fileAccess", "None"), payload.get("privilege"))
-        return {**grant.public(), "warning": ELEVATED_WARNING if grant.privilege == "elevated" else AGENT_WARNING}
+        return access_view(grant)
     if tool == "access_status":
-        grant = agents.owned(identity, payload["access"])
-        return {**grant.public(), "warning": ELEVATED_WARNING if grant.privilege == "elevated" else AGENT_WARNING}
+        return access_view(agents.owned(identity, payload["access"]))
     if tool == "release_access":
         return await agents.release(identity, payload["access"], bool(payload.get("closeConnection", False)))
     if tool in {"terminal_write", "terminal_read", "terminal_screen", "files", "copy", "request_sudo"}:

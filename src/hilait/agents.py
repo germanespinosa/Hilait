@@ -381,16 +381,26 @@ class AgentRuntime:
             await self.sessions.close(grant.session_id, "Agent completed its purpose")
         return grant.public()
 
+    def idle_timeout_minutes(self, profile_id: str) -> int:
+        try:
+            return int(self.store.profile(profile_id).get("agent_idle_timeout_minutes", 10))
+        except KeyError:
+            return 10
+
+    def expire_pending(self) -> None:
+        """Expire requests left pending past 10 minutes, so the UI never lists a request that cannot be approved."""
+        for grant in list(self.grants.values()):
+            if grant.state == "Pending":
+                self.pending(grant.id)
+
     async def idle_loop(self) -> None:
         while True:
             await asyncio.sleep(5)
+            self.expire_pending()
             for grant in list(self.grants.values()):
                 if grant.state not in {"Approved", "Paused"} or not grant.session_id or grant.human_controlled or grant.active_ops:
                     continue
-                try:
-                    minutes = int(self.store.profile(grant.profile_id).get("agent_idle_timeout_minutes", 10))
-                except KeyError:
-                    minutes = 10
+                minutes = self.idle_timeout_minutes(grant.profile_id)
                 if minutes > 0 and time.monotonic() - grant.last_activity > 60 * minutes:
                     self.audit.write("agent_idle_timeout", grant.context(), {"minutes": minutes})
                     await self.sessions.close(grant.session_id, "Agent inactivity timeout")

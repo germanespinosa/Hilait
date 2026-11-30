@@ -4,6 +4,7 @@
     {
       "version": "0.1.64",
       "date": "2026-11-30",
+      "commit": "20b71d63442f8ca94a4492749e8424bb49cc497d",
       "notes": [
         "Access requests made while no Hilait page was open are no longer invisible: the request opens when you load the page, and a requests-waiting button stays in the sidebar until it is handled.",
         "Pending requests now expire on time (after 10 minutes) instead of lingering until something touches them.",

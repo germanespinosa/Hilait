@@ -6,8 +6,8 @@ lives, and the invariants that changes must preserve. The user-facing
 behaviour is documented in [README.md](../README.md); credential handling is
 documented in [CREDENTIAL_SECURITY.md](CREDENTIAL_SECURITY.md).
 
-*Last reviewed for package version **0.1.64** (pending requests, idle timeout reporting),
-2026-11-30.* Update this file
+*Last reviewed for package version **0.1.65** (reachability check before access requests),
+2026-12-01.* Update this file
 whenever a change alters the architecture, an API, a stored file, or an
 invariant listed below.
 
@@ -292,6 +292,12 @@ States: `Pending → Approved ⇄ Paused → {Denied, Expired, Revoked, Closed}`
 1. `request_access(connection, purpose, fileAccess, privilege)` — purpose
    80–8000 chars; scope `None < Remote < LocalTransfers`; ≤3 pending per
    agent, ≤20 total. Audited as `access_requested`.
+   Before the grant is created, `AgentRuntime.request` awaits `self.probe`
+   (`sessions.probe_ssh`: TCP connect + `SSH-` banner, 5 s each, no
+   credentials). On failure it audits `access_request_unreachable` and raises
+   `SSHConnectionError` (machine name only, never host/port) without creating
+   a grant or notifying anyone. `tests/conftest.py` replaces the probe with a
+   no-op unless a test is marked `real_probe`.
 2. If an active standing authorization exists for (agent, machine, tier)
    with a scope ≥ requested, it auto-approves.
 3. Otherwise the UI shows the request and ntfy (if enabled) sends
@@ -401,7 +407,7 @@ depending on `sudo_policy` (`runtime.sudo_consents`, in memory).
   `copy_completed`, `access_requested`, `access_state_changed`,
   `sudo_requested/output`, `automatic_approval_*`, `agent_token_*`,
   `notification_*`, `activity_reviewed`, `review_access_revoked`,
-  `agent_idle_timeout`, `session_log_deleted`, `activity_retention_applied`,
+  `agent_idle_timeout`, `access_request_unreachable`, `session_log_deleted`, `activity_retention_applied`,
   `transfer_settings_changed`, `transfer_file_uploaded/downloaded`,
   `transfer_item_deleted`.
 
@@ -569,7 +575,7 @@ hilait serve --open          # local run on http://127.0.0.1:8765
   `test_tiered_access`, `test_transfers`, `test_review`, `test_storage`,
   `test_security_storage`, `test_admin_auth`, `test_agent_enrollment`,
   `test_ntfy`, `test_lan`, `test_mcp`, `test_build_info`,
-  `test_profile_shell`, `test_pending_requests`, `test_uploaded_keys` (fixture accepts an optional
+  `test_profile_shell`, `test_pending_requests`, `test_reachability`, `test_uploaded_keys` (fixture accepts an optional
   authorized_keys path for key login).
 * Versioning: bump `version` in `pyproject.toml` **and** `__version__` in
   `src/hilait/__init__.py` together on each user-visible change (history

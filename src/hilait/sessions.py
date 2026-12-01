@@ -41,6 +41,45 @@ def _connection_problem(name: str, exc: BaseException) -> SSHConnectionError:
     return SSHConnectionError(f"Could not open an SSH session on {name}: {type(exc).__name__}: {exc}".rstrip(": "))
 
 
+PROBE_TIMEOUT = 5.0
+
+
+async def probe_ssh(name: str, host: str, port: int, timeout: float = PROBE_TIMEOUT) -> None:
+    """Check that the machine's SSH service answers (TCP connect plus the server's "SSH-" banner).
+
+    No credentials are sent and no session is opened. Raises SSHConnectionError worded with the
+    machine name only, so agents learn that the connection is impossible without learning the host.
+    """
+    writer = None
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, int(port)), timeout)
+        banner = b""
+        for _ in range(5):  # RFC 4253 lets a server send a few text lines before its version line
+            banner = await asyncio.wait_for(reader.readline(), timeout)
+            if banner.startswith(b"SSH-") or not banner:
+                break
+    except (asyncio.TimeoutError, TimeoutError):
+        raise SSHConnectionError(f"{name} is not reachable right now: its SSH service did not answer within "
+                                 f"{timeout:g} seconds. It may be off, rebooting or unreachable.") from None
+    except ConnectionRefusedError:
+        raise SSHConnectionError(f"{name} is not reachable right now: it refused the SSH connection. "
+                                 "Its SSH service may not be running.") from None
+    except socket.gaierror:
+        raise SSHConnectionError(f"{name} is not reachable right now: its address could not be resolved.") from None
+    except OSError as exc:
+        raise SSHConnectionError(f"{name} is not reachable right now: {exc.strerror or type(exc).__name__}.") from None
+    finally:
+        if writer is not None:
+            writer.close()
+            try:
+                await asyncio.wait_for(writer.wait_closed(), 1)
+            except Exception:
+                pass
+    if not banner.startswith(b"SSH-"):
+        raise SSHConnectionError(f"{name} is not reachable right now: something answered on its SSH port, "
+                                 "but it is not an SSH service.")
+
+
 class _TrustPolicy(paramiko.MissingHostKeyPolicy):
     def __init__(self, store: Store, host: str, port: int) -> None:
         self.store, self.host, self.port = store, host, port

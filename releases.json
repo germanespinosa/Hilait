@@ -2,6 +2,14 @@
   "repo": "germanespinosa/Hilait",
   "releases": [
     {
+      "version": "0.1.65",
+      "date": "2026-12-01",
+      "notes": [
+        "Before an access request reaches you, Hilait checks that the machine's SSH service answers. If it doesn't, the agent is told right away that the connection is not possible (and why), and you are not asked to approve anything.",
+        "Refused requests for unreachable machines are recorded in the activity log."
+      ]
+    },
+    {
       "version": "0.1.64",
       "date": "2026-11-30",
       "commit": "20b71d63442f8ca94a4492749e8424bb49cc497d",

@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .files import FileService
-from .sessions import SessionManager
+from .sessions import SessionManager, SSHConnectionError, probe_ssh
 from .storage import Audit, Store, utc_now
 from .transfers import TransferArea
 
@@ -100,6 +100,7 @@ class AgentRuntime:
         self.lock = asyncio.Lock()
         self.notifications: set[asyncio.Queue] = set()
         self.on_pending = None
+        self.probe = probe_ssh  # replaced in tests that have no SSH server to reach
         self.approving: set[str] = set()
         sessions.on_close = self._session_closed
 
@@ -264,6 +265,14 @@ class AgentRuntime:
             raise ValueError("State a detailed purpose (80–8000 characters) and valid file access.")
         if sum(g.state == "Pending" for g in self.grants.values()) >= 20 or sum(g.state == "Pending" and g.agent_id == agent["id"] for g in self.grants.values()) >= 3:
             raise ValueError("Too many pending requests.")
+        # Fail fast: do not ask the human to approve access to a machine that cannot be reached.
+        try:
+            await self.probe(profile["name"], profile["host"], profile.get("port", 22))
+        except SSHConnectionError as exc:
+            self.audit.write("access_request_unreachable", {"agentId": agent["id"], "agent": agent["name"],
+                                                            "profile": profile_id, "connection": profile["name"]},
+                             {"purpose": purpose, "fileAccess": scope, "privilege": tier, "error": str(exc)})
+            raise SSHConnectionError(f"{exc} No access request was created; try again once it is back.") from None
         grant = Grant(str(uuid.uuid4()), agent["id"], agent["name"], profile_id, profile["name"], purpose, scope, tier)
         self.audit.write("access_requested", grant.context(), {"purpose": purpose, "fileAccess": scope, "privilege": tier})
         self.grants[grant.id] = grant

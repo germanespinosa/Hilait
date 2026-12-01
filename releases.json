@@ -4,6 +4,7 @@
     {
       "version": "0.1.65",
       "date": "2026-12-01",
+      "commit": "b7e5ef064958d9a7b7f0081c0343406aa37b2a0e",
       "notes": [
         "Before an access request reaches you, Hilait checks that the machine's SSH service answers. If it doesn't, the agent is told right away that the connection is not possible (and why), and you are not asked to approve anything.",
         "Refused requests for unreachable machines are recorded in the activity log."

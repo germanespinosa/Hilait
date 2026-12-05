@@ -273,7 +273,8 @@ body.modal-open { overflow: hidden; }
   .workspace[data-view="list"] { grid-template-rows: minmax(0, 1fr) auto; grid-template-areas: "machines" "status"; }
   .workspace[data-view="welcome"] { grid-template-rows: auto minmax(0, 1fr) auto; grid-template-areas: "machines" "main" "status"; }
   .workspace[data-view="list"] .main-pane, .workspace[data-view="list"] .sessions-pane, .workspace[data-view="welcome"] .sessions-pane { display: none; }
-  .workspace[data-view="session"] .machines-pane, .workspace[data-view="session"].single-session .sessions-pane { display: none; }
+  .workspace[data-view="session"] .machines-pane { display: none; }
+  .open-sessions { margin-bottom: 6px; }
   .workspace[data-view="welcome"] .search-label, .workspace[data-view="welcome"] .eyebrow, .workspace[data-view="welcome"] #machine-list { display: none; }
   .mobile-only { display: inline-flex !important; }
   .machines-pane { max-height: none; padding: max(14px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right)) 8px max(14px, env(safe-area-inset-left)); border: 0; }
@@ -288,6 +289,7 @@ body.modal-open { overflow: hidden; }
   #session-list { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; }
   #session-list .session-row { flex: 0 0 auto; max-width: 70vw; margin: 0; padding: 6px 12px; background: var(--panel); border-color: var(--line); }
   #session-list .session-row.selected { background: var(--selected); border-color: var(--accent); }
+  #session-list .session-row .session-purpose, #session-list .new-session small { display: none; }
   .main-pane { padding: 8px max(8px, env(safe-area-inset-right)) 8px max(8px, env(safe-area-inset-left)); }
   .terminal-top { padding: 0; }
   #terminal { padding: 4px; border-radius: var(--radius); }
@@ -386,3 +388,14 @@ input[type="file"]::file-selector-button { font: inherit; margin-right: 10px; pa
 .pending-requests.hidden { display: none; }
 .pending-requests strong, .pending-requests small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pending-requests small { font-weight: 500; }
+
+/* Open sessions (phone list view) and the machine sheet */
+@media (min-width: 701px) { .open-sessions { display: none; } }
+#open-session-list, .sheet-sessions { display: grid; gap: 6px; }
+#open-session-list .session-row, .sheet-sessions .session-row { width: 100%; height: auto; min-height: var(--control); display: grid; gap: 2px; padding: 8px 12px; text-align: left; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); cursor: pointer; }
+#open-session-list .session-row small, .sheet-sessions .session-row small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.sheet-sessions { margin: 4px 0 14px; }
+.session-count { display: inline-grid; place-items: center; min-width: 20px; height: 20px; margin-left: 8px; padding: 0 6px; font-size: var(--text-xs, 12px); font-weight: 600; color: var(--on-primary); background: var(--primary); border-radius: 10px; vertical-align: middle; }
+.session-row.new-session { border-style: dashed; }
+#session-list .session-row.new-session { width: 100%; height: auto; display: grid; gap: 2px; text-align: left; font: inherit; cursor: pointer; }
+@media (max-width: 700px) { #session-list .session-row.new-session { width: auto; align-content: center; } }

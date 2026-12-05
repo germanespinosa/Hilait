@@ -6,8 +6,8 @@ lives, and the invariants that changes must preserve. The user-facing
 behaviour is documented in [README.md](../README.md); credential handling is
 documented in [CREDENTIAL_SECURITY.md](CREDENTIAL_SECURITY.md).
 
-*Last reviewed for package version **0.1.65** (reachability check before access requests),
-2026-12-01.* Update this file
+*Last reviewed for package version **0.1.66** (phone session navigation),
+2026-12-05.* Update this file
 whenever a change alters the architecture, an API, a stored file, or an
 invariant listed below.
 
@@ -547,6 +547,14 @@ model.
   Windows connections in `updateTier` (account setup forced to single account,
   sudo password and approval hidden); the server separately refuses tiered
   Windows profiles and managed sudo on Windows.
+* Phone navigation (≤700 px): `renderOpenSessions()` lists every session in
+  `#open-sessions` above the machine list; tapping a machine with sessions
+  opens `machineSheet()` (its sessions plus New session / Edit connection);
+  `renderSessions()` appends a **+ New session** row/chip; `sessionLabel()`
+  adds the 6-character session id shown in the terminal title. The
+  `/ws/events` handler only follows `session_opened` / approved grants into the
+  terminal on wider layouts (`narrow()` → status line instead), so another
+  device or an approved agent never replaces the terminal you are in.
 * Settings → Updates (`updateSettings`) pages release notes `RELEASE_PAGE` (10)
   at a time; the version picker keeps every release (Recent / Older groups) and
   choosing one jumps to its page.

@@ -44,13 +44,21 @@
     $('#input-dialog-form').onsubmit = async event => { event.preventDefault(); const form=event.currentTarget, button=form.querySelector('[type="submit"]'); button.disabled=true; try { await task(formData(form)); closeModal(); await refresh(); } catch(error) { const message=$('#input-dialog-error'); if(message){message.textContent=error.message;message.classList.remove('hidden');}else toast(error.message,true); if(button.isConnected)button.disabled=false; } };
   }
   function formData(form) { return Object.fromEntries(new FormData(form).entries()); }
+  // Phone layout: one pane at a time (list, or a single terminal), see the 700px media query in app.css.
+  const narrow = () => matchMedia('(max-width: 700px)').matches;
+  const touch = () => matchMedia('(pointer: coarse), (max-width: 700px)').matches;
+  const sessionsFor = profileId => state.sessions.filter(s => s.profile === profileId).sort((a, b) => b.createdUtc.localeCompare(a.createdUtc));
+  const sessionTime = session => new Date(session.createdUtc).toLocaleTimeString([], {hour:'numeric', minute:'2-digit'});
+  // "Your session · 3fa2c1": the short id matches the terminal title, so two sessions on one machine differ.
+  const sessionLabel = session => `${session.owner === 'You' ? 'Your session' : session.owner}${state.profiles.find(p => p.id === session.profile)?.access_mode === 'tiered' ? ` · ${tierLabel(session.privilege)}` : ''} · ${session.id.slice(0, 6)}`;
+  function openSession(session) { selectedProfile = session.profile; selectedSession = session.id; closeModal(); render(); }
   function selectedMachine() { return state?.profiles.find(p => p.id === selectedProfile); }
   function selectedConnection() { return state?.sessions.find(s => s.id === selectedSession); }
   function menu(items, x, y) { contextMenu?.remove(); contextMenu = document.createElement('div'); contextMenu.className = 'context-menu'; contextMenu.style.left = Math.min(x, innerWidth - 220) + 'px'; contextMenu.style.top = Math.min(y, innerHeight - 230) + 'px'; for (const [label, callback] of items) { const button = document.createElement('button'); button.textContent = label; button.onclick = () => { contextMenu.remove(); contextMenu = null; callback(); }; contextMenu.appendChild(button); } document.body.appendChild(contextMenu); }
   document.addEventListener('click', event => { if (contextMenu && !contextMenu.contains(event.target)) { contextMenu.remove(); contextMenu = null; } });
 
   function render() {
-    renderMachines(); renderSessions(); renderSelected();
+    renderMachines(); renderOpenSessions(); renderSessions(); renderSelected();
     $('#workspace').dataset.view = selectedConnection() ? 'session' : state.profiles.length ? 'list' : 'welcome';
     const requestForm = $('#request-form');
     if (requestForm && !state.grants.some(grant => grant.access === requestForm.dataset.access && grant.state === 'Pending')) closeModal();
@@ -59,7 +67,7 @@
     const ready = state.otpEnabled;
     $('#new-profile').disabled = !ready;
     $('#new-profile').title = ready ? 'New connection' : 'Set up an authenticator first';
-    $('#welcome-title').textContent = !ready ? 'Set up an authenticator first' : hasProfiles ? (matchMedia('(pointer: coarse), (max-width: 700px)').matches ? 'Tap a machine to connect' : 'Double-click a machine to connect') : 'Add a connection';
+    $('#welcome-title').textContent = !ready ? 'Set up an authenticator first' : hasProfiles ? (touch() ? 'Tap a machine to connect' : 'Double-click a machine to connect') : 'Add a connection';
     $('#welcome-copy').textContent = ready ? 'Save a machine to start a terminal session.' : 'Your saved connections will be encrypted with its key.';
     $('#welcome-copy').classList.toggle('hidden', ready && hasProfiles);
     $('#welcome-new').textContent = ready ? 'New connection' : 'Set up authenticator';
@@ -70,8 +78,10 @@
     const search = $('#search-profiles').value.toLowerCase();
     for (const profile of state.profiles.filter(p => (p.name + ' ' + p.host).toLowerCase().includes(search))) {
       const row = document.createElement('div'); row.className = 'machine' + (selectedProfile === profile.id ? ' selected' : ''); row.draggable = true; row.dataset.id = profile.id; row.tabIndex = 0; row.setAttribute('role','button'); row.setAttribute('aria-label',`Connection ${profile.name}`);
-      row.innerHTML = `<strong>${state.sessions.some(s => s.profile === profile.id) ? '<i class="connected-dot"></i>' : ''}${escaped(profile.name)}</strong><small>${escaped(profile.username)}@${escaped(profile.host)}:${profile.port} · ${profile.access_mode==='tiered'?'Separate accounts':'Single account'}</small>`;
-      row.onclick = () => { if (matchMedia('(pointer: coarse), (max-width: 700px)').matches && !state.sessions.some(s => s.profile === profile.id)) { connect(profile.id); return; } selectedProfile = profile.id; selectedSession = state.sessions.filter(s => s.profile === profile.id).at(-1)?.id || null; list.querySelectorAll('.machine').forEach(item => item.classList.toggle('selected', item === row)); renderSessions(); renderSelected(); };
+      const open = sessionsFor(profile.id).length;
+      row.innerHTML = `<strong>${open ? '<i class="connected-dot"></i>' : ''}${escaped(profile.name)}${open ? `<span class="session-count" title="${open} open session${open === 1 ? '' : 's'}">${open}</span>` : ''}</strong><small>${escaped(profile.username)}@${escaped(profile.host)}:${profile.port} · ${profile.access_mode==='tiered'?'Separate accounts':'Single account'}</small>`;
+      // Touch: a machine with no session connects; one with sessions opens a sheet to pick a session or start a new one.
+      row.onclick = () => { if (touch()) { if (open) machineSheet(profile); else connect(profile.id); return; } selectedProfile = profile.id; selectedSession = state.sessions.filter(s => s.profile === profile.id).at(-1)?.id || null; list.querySelectorAll('.machine').forEach(item => item.classList.toggle('selected', item === row)); renderSessions(); renderSelected(); };
       row.ondblclick = () => connect(profile.id);
       row.onkeydown = event => { if (event.key === 'Enter') { event.preventDefault(); const existing=state.sessions.filter(item=>item.profile===profile.id).at(-1); if (existing) { selectedProfile=profile.id; selectedSession=existing.id; render(); } else connect(profile.id); } else if (event.key === ' ') { event.preventDefault(); row.click(); } };
       row.oncontextmenu = event => { event.preventDefault(); selectedProfile = profile.id; render(); menu([...(state.sessions.some(item=>item.profile===profile.id) ? [["Disconnect", () => disconnect(state.sessions.filter(item=>item.profile===profile.id).at(-1).id)], ["New session", () => connect(profile.id)]] : [["Connect", () => connect(profile.id)]]), ["Open in Files", () => { const found = state.sessions.find(s => s.profile === profile.id); if (found) { selectedSession = found.id; render(); showFiles(); } else connect(profile.id); }], ["Edit connection", () => profileDialog(profile)], ["Delete connection", () => deleteProfile(profile)]], event.clientX, event.clientY); };
@@ -82,6 +92,26 @@
     }
     list.ondragover = event => { if (draggedMachine) event.preventDefault(); };
     list.ondrop = event => { event.preventDefault(); if (!draggedMachine || !dragPlaceholder) return; const ids = [...list.children].filter(el => el === dragPlaceholder || (el.classList.contains('machine') && el.dataset.id !== draggedMachine.id)).map(el => el === dragPlaceholder ? draggedMachine.id : el.dataset.id); const hidden = state.profiles.map(p => p.id).filter(id => !ids.includes(id)); action(async () => api('/api/profiles/order', 'POST', {ids: [...ids, ...hidden]})); };
+  }
+  function sessionRow(session, withMachine) {
+    const row = document.createElement('button'); row.type = 'button'; row.className = 'session-row' + (selectedSession === session.id ? ' selected' : '');
+    row.innerHTML = `<strong>${withMachine ? `${escaped(session.connection)} · ` : ''}${escaped(sessionLabel(session))}</strong><small>${sessionTime(session)} · ${escaped(session.state)}${session.purpose ? ` · ${escaped(session.purpose)}` : ''}</small>`;
+    row.onclick = () => openSession(session);
+    return row;
+  }
+  function renderOpenSessions() {
+    const sessions = [...state.sessions].sort((a, b) => b.createdUtc.localeCompare(a.createdUtc));
+    $('#open-sessions').classList.toggle('hidden', sessions.length === 0);
+    const list = $('#open-session-list'); list.innerHTML = '';
+    for (const session of sessions) list.appendChild(sessionRow(session, true));
+  }
+  function machineSheet(profile) {
+    const sessions = sessionsFor(profile.id);
+    openModal(head(profile.name, `${sessions.length} open session${sessions.length === 1 ? '' : 's'}`) + `<div id="sheet-sessions" class="list sheet-sessions"></div><div class="modal-actions sheet-actions"><button type="button" id="sheet-edit">Edit connection</button><button type="button" class="primary" id="sheet-new">New session</button></div>`, true);
+    const list = $('#sheet-sessions');
+    for (const session of sessions) list.appendChild(sessionRow(session, false));
+    $('#sheet-new').onclick = () => { closeModal(); connect(profile.id); };
+    $('#sheet-edit').onclick = () => { closeModal(); profileDialog(profile); };
   }
   // Requests made while this page was closed or reconnecting never got a live "request" event,
   // so pending ones stay listed here and the oldest unseen one opens once when no dialog is open.
@@ -99,10 +129,11 @@
   }
   function renderSessions() {
     const list = $('#session-list'); list.innerHTML = '';
-    const sessions = state.sessions.filter(s => s.profile === selectedProfile).sort((a, b) => b.createdUtc.localeCompare(a.createdUtc));
+    const sessions = sessionsFor(selectedProfile);
     $('#workspace').classList.toggle('no-sessions', sessions.length === 0);
     $('#workspace').classList.toggle('single-session', sessions.length <= 1);
-    for (const session of sessions) { const row = document.createElement('div'); row.className = 'session-row' + (selectedSession === session.id ? ' selected' : ''); row.tabIndex = 0; row.setAttribute('role','button'); row.innerHTML = `<strong>${escaped(session.owner === 'You' ? 'Your session' : session.owner)} · ${escaped(tierLabel(session.privilege))}</strong><small>${new Date(session.createdUtc).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'})} · ${escaped(session.state)}</small><small title="${escaped(session.purpose)}">${escaped(session.purpose)}</small>`; row.onclick = () => { selectedSession = session.id; render(); }; row.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectedSession = session.id; render(); } }; row.oncontextmenu = event => { event.preventDefault(); menu([["Open files", () => { selectedSession = session.id; render(); showFiles(); }], ["Disconnect", () => disconnect(session.id)]], event.clientX, event.clientY); }; list.appendChild(row); }
+    for (const session of sessions) { const row = document.createElement('div'); row.className = 'session-row' + (selectedSession === session.id ? ' selected' : ''); row.tabIndex = 0; row.setAttribute('role','button'); row.innerHTML = `<strong>${escaped(sessionLabel(session))}</strong><small>${sessionTime(session)} · ${escaped(session.state)}</small><small class="session-purpose" title="${escaped(session.purpose)}">${escaped(session.purpose)}</small>`; row.onclick = () => { selectedSession = session.id; render(); }; row.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectedSession = session.id; render(); } }; row.oncontextmenu = event => { event.preventDefault(); menu([["Open files", () => { selectedSession = session.id; render(); showFiles(); }], ["Disconnect", () => disconnect(session.id)]], event.clientX, event.clientY); }; list.appendChild(row); }
+    if (sessions.length) { const add = document.createElement('button'); add.type = 'button'; add.className = 'session-row new-session'; add.innerHTML = '<strong>+ New session</strong><small>Another terminal on this machine</small>'; add.onclick = () => connect(selectedProfile); list.appendChild(add); }
   }
   function renderSelected() {
     const session = selectedConnection();
@@ -859,7 +890,10 @@
   async function exportLog(id){const response=await fetch(`/api/logs/${id}/export`,{headers:{Authorization:'Bearer '+token}});if(!response.ok){toast('Export failed',true);return;}const blob=await response.blob();const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=`hilait-${id}.json`;a.click();setTimeout(()=>URL.revokeObjectURL(url),5000);}
   function deleteLog(id){confirmDialog('Delete session log','Its recorded evidence and review will be permanently removed.','Delete log',()=>api(`/api/logs/${id}`,'DELETE'),showLogs);}
 
-  function eventStream(){eventsSocket?.close();const socket=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws/events`);eventsSocket=socket;socket.onopen=()=>socket.send(JSON.stringify({type:'auth',token}));socket.onmessage=async event=>{const data=JSON.parse(event.data);if(data.type==='state'){state=data.state;render();return;}if(data.type==='review_progress'){status(data.message);const line=$('#review-progress');if(line)line.textContent=data.message;return;}if(data.type==='sudo_request'){sudoModal(data.request);return;}await refresh();if(data.type==='agent_token_request') toast('Agent token request · Review in Settings → Agent Access');if(data.type.startsWith('agent_token_') && $('#modal .settings-nav button[data-tab="agents"]')?.classList.contains('active')) settingsTab('agents');if(data.type==='request'){const pending=state.grants.find(g=>g.access===data.grant.access&&g.state==='Pending');if(pending){shownRequests.add(pending.access);requestModal(pending);}}if(data.type==='session_opened'){selectedProfile=data.profile;selectedSession=data.session;render();}if(data.type==='access'&&data.grant.state==='Approved'&&data.grant.session){selectedProfile=data.grant.profile;selectedSession=data.grant.session;render();}};socket.onclose=e=>{if(eventsSocket!==socket)return;if(e.code===4401){login();return;}setTimeout(()=>{if(token)eventStream();},2500);};}
+  function eventStream(){eventsSocket?.close();const socket=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws/events`);eventsSocket=socket;socket.onopen=()=>socket.send(JSON.stringify({type:'auth',token}));socket.onmessage=async event=>{const data=JSON.parse(event.data);if(data.type==='state'){state=data.state;render();return;}if(data.type==='review_progress'){status(data.message);const line=$('#review-progress');if(line)line.textContent=data.message;return;}if(data.type==='sudo_request'){sudoModal(data.request);return;}await refresh();if(data.type==='agent_token_request') toast('Agent token request · Review in Settings → Agent Access');if(data.type.startsWith('agent_token_') && $('#modal .settings-nav button[data-tab="agents"]')?.classList.contains('active')) settingsTab('agents');if(data.type==='request'){const pending=state.grants.find(g=>g.access===data.grant.access&&g.state==='Pending');if(pending){shownRequests.add(pending.access);requestModal(pending);}}// On a phone only one pane shows, so never switch away from what the user is looking at; the session
+// appears under Open sessions instead. Wider layouts keep following new sessions as before.
+const follow=(profile,session,label)=>{if(narrow()){if(session!==selectedSession)status(`${label} · see Open sessions`);return;}selectedProfile=profile;selectedSession=session;render();};
+if(data.type==='session_opened')follow(data.profile,data.session,'Session opened');if(data.type==='access'&&data.grant.state==='Approved'&&data.grant.session)follow(data.grant.profile,data.grant.session,`${data.grant.agent} connected to ${data.grant.connection}`);};socket.onclose=e=>{if(eventsSocket!==socket)return;if(e.code===4401){login();return;}setTimeout(()=>{if(token)eventStream();},2500);};}
   async function login(){try{await refresh();$('#login').classList.add('hidden');$('#otp-login').classList.add('hidden');$('#workspace').classList.remove('hidden');eventStream();resumeUpdateWatch();if(pendingSettingsTab){const tab=pendingSettingsTab;pendingSettingsTab=null;settings(tab);}}catch(error){$('#workspace').classList.add('hidden');let otpEnabled=error.details?.detail?.code==='otp_required';if(!otpEnabled){try{otpEnabled=(await api('/api/auth/mode')).otp_enabled;}catch{}}if(otpEnabled){$('#login').classList.add('hidden');$('#otp-login').classList.remove('hidden');$('#otp-login-error').textContent='';let mode=null;try{mode=await api('/api/auth/mode');}catch{}const passkey=window.HilaitPasskey.offerSignIn(mode);$('#passkey-login').classList.toggle('hidden',!passkey);$('#otp-login-hint').textContent=passkey?'Or enter the code from your authenticator app.':'Enter the code from your authenticator app.';if(passkey)$('#passkey-login').focus();else $('#otp-login-code').focus();}else{$('#otp-login').classList.add('hidden');$('#login').classList.remove('hidden');$('#login-error').textContent=error.message;}}}
   $('#login-button').onclick=()=>{token=$('#login-token').value.trim();sessionStorage.setItem('hilait-token',token);login();};$('#login-token').onkeydown=e=>{if(e.key==='Enter')$('#login-button').click();};
   $('#passkey-login').onclick=async()=>{$('#otp-login-error').textContent='';const button=$('#passkey-login');button.disabled=true;try{token=await window.HilaitPasskey.signIn(rawApi);sessionStorage.setItem('hilait-token',token);await login();}catch(error){$('#otp-login-error').textContent=error.message;}finally{button.disabled=false;}};

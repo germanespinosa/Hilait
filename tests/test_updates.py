@@ -250,3 +250,12 @@ def test_connect_retry_after_trusting_host_key_tolerates_closed_dialog():
     script = (Path(__file__).resolve().parents[1] / "src/hilait/static/app.js").read_text()
     assert "$('#connect-error')?.classList.add('hidden')" in script
     assert "$('#connect-error').classList" not in script
+
+
+def test_phone_session_navigation_is_wired():
+    root = Path(__file__).resolve().parents[1] / "src/hilait/static"
+    script, page = (root / "app.js").read_text(), (root / "index.html").read_text()
+    assert 'id="open-sessions"' in page and 'id="open-session-list"' in page
+    for marker in ("function renderOpenSessions()", "function machineSheet(profile)", "if (open) machineSheet(profile); else connect(profile.id)",
+                   "'+ New session'", "if(narrow())"):
+        assert marker.replace("'+ New session'", "+ New session") in script, marker

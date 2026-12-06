@@ -2,6 +2,15 @@
   "repo": "germanespinosa/Hilait",
   "releases": [
     {
+      "version": "0.1.67",
+      "date": "2026-12-06",
+      "notes": [
+        "Browser notifications: turn them on in Settings → Notifications to get access requests, sudo approvals, agent token requests and low review scores on your phone or computer, like any website. Tapping one opens that request.",
+        "Hilait is now a proper installable app (Add to Home Screen), with its own icon; on iPhone, notifications work from the Home Screen app.",
+        "Notifications are encrypted for each device; manage devices, send a test, or remove one from the same settings page."
+      ]
+    },
+    {
       "version": "0.1.66",
       "date": "2026-12-05",
       "commit": "816fee8c395b874ce89a62d3020d64bb9e631665",

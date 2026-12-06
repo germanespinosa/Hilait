@@ -6,8 +6,8 @@ lives, and the invariants that changes must preserve. The user-facing
 behaviour is documented in [README.md](../README.md); credential handling is
 documented in [CREDENTIAL_SECURITY.md](CREDENTIAL_SECURITY.md).
 
-*Last reviewed for package version **0.1.66** (phone session navigation),
-2026-12-05.* Update this file
+*Last reviewed for package version **0.1.67** (browser notifications, installable app),
+2026-12-06.* Update this file
 whenever a change alters the architecture, an API, a stored file, or an
 invariant listed below.
 
@@ -69,6 +69,7 @@ src/hilait/
   updater.py       Standalone stdlib root updater (copied to /usr/local/lib/hilait-updater): installs a release commit, adds the transfer-folder ReadWritePaths drop-in, refreshes itself from a newer shipped copy (UPDATER_VERSION), restarts, health-checks, rolls back
   review.py        LLM activity review: evidence building, prompts, provider streaming, result validation
   ntfy.py          ntfy push for pending approvals and low review scores
+  push.py          Browser Web Push: VAPID key, device subscriptions (push service allowlist), RFC 8291 encryption, event notifications
   tls.py           Persistent self-signed certificate for `--lan` HTTPS
   static/          Browser UI (no framework, no build step except the xterm bundle)
     index.html     Main workspace shell (CSP: self only); {{VERSION}}/{{BUILD}} substituted by server
@@ -193,6 +194,7 @@ Master key: Fernet key from `HILAIT_MASTER_KEY_FILE`, else
 | `activity-settings.json` | plaintext | — | Activity folder + `retention_days` |
 | `activity-records.current` | — | — | 32-hex active audit "generation" |
 | `activity-records/` (movable) | `Audit` | master | Audit records (see §9) |
+| `push.enc` | `WebPush` | master | VAPID private key (PKCS#8 PEM), device subscriptions (endpoint, p256dh, auth, name), per-grant review alert scores |
 | `passkeys.json` | `Passkeys` | master | Registered passkeys: id, name, alg, SPKI public key, sign count |
 | `passkey-settings.json` | `Passkeys` | master | `origin`, `rp_id`, `policy` (off/elevated/all) |
 | `transfer-settings.json` | `TransferArea` | plaintext | Optional transfer root override |
@@ -407,7 +409,7 @@ depending on `sudo_policy` (`runtime.sudo_consents`, in memory).
   `copy_completed`, `access_requested`, `access_state_changed`,
   `sudo_requested/output`, `automatic_approval_*`, `agent_token_*`,
   `notification_*`, `activity_reviewed`, `review_access_revoked`,
-  `agent_idle_timeout`, `access_request_unreachable`, `session_log_deleted`, `activity_retention_applied`,
+  `agent_idle_timeout`, `access_request_unreachable`, `push_device_added/removed`, `session_log_deleted`, `activity_retention_applied`,
   `transfer_settings_changed`, `transfer_file_uploaded/downloaded`,
   `transfer_item_deleted`.
 
@@ -485,6 +487,15 @@ Passkeys: `GET /api/passkeys`, `PUT /api/passkeys/settings` (OTP code),
 `POST /api/passkeys/register/options` (OTP code), `POST /api/passkeys/register`,
 `POST /api/passkeys/{id}/delete` (OTP code), `POST /api/passkeys/challenge`
 `{action, target}` → `{required, options}`.
+
+Browser notifications: `GET /api/push` (VAPID public key, devices without
+endpoints/keys), `POST /api/push/devices` (subscription JSON + name; endpoint
+must be a known push service), `POST /api/push/devices/remove` `{id}|{endpoint}`,
+`POST /api/push/devices/{id}/test`. Public app shell: `GET /sw.js` (service
+worker, root scope, no caching of requests) and `GET /manifest.webmanifest`.
+`Runtime.notify_pending` fans pending requests out to ntfy and Web Push; agent
+token requests, sudo requests (`_sudo`) and review alerts also go to
+`runtime.push`. A 404/410 from a push service deletes that device.
 
 Agent (Bearer agent token): `POST /agent/{tool}`, and the hosted MCP endpoint
 `GET|POST|DELETE /mcp` (raw ASGI route to `RemoteMCP`; 401 without a valid
@@ -583,7 +594,7 @@ hilait serve --open          # local run on http://127.0.0.1:8765
   `test_tiered_access`, `test_transfers`, `test_review`, `test_storage`,
   `test_security_storage`, `test_admin_auth`, `test_agent_enrollment`,
   `test_ntfy`, `test_lan`, `test_mcp`, `test_build_info`,
-  `test_profile_shell`, `test_pending_requests`, `test_reachability`, `test_uploaded_keys` (fixture accepts an optional
+  `test_profile_shell`, `test_pending_requests`, `test_push`, `test_reachability`, `test_uploaded_keys` (fixture accepts an optional
   authorized_keys path for key login).
 * Versioning: bump `version` in `pyproject.toml` **and** `__version__` in
   `src/hilait/__init__.py` together on each user-visible change (history
@@ -638,3 +649,7 @@ hilait serve --open          # local run on http://127.0.0.1:8765
 14. In-app updates: the service only writes a version number to `update/request.json`; the root updater builds the
     download URL from its own config (fixed repo, `archive/<commit>.zip`) using the commit recorded for that version in
     `releases.json` on GitHub; it accepts only versions listed there. Never let the service pass URLs, paths or commands to the updater. The transfer-folder drop-in uses only the root-owned `transfer_dir` in `/etc/hilait/updater.json` (from the unit at install time), never `transfer-settings.json`, which the service can write. Bump `UPDATER_VERSION` whenever updater.py changes: installed updaters replace themselves only with a higher version.
+15. Web Push only ever posts to subscription endpoints on the push-service
+    allowlist in `push.endpoint_allowed` (HTTPS, port 443, known hosts), so the
+    subscription API cannot turn Hilait into a request proxy; payloads are always
+    encrypted per device and carry no secrets.

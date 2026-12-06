@@ -623,13 +623,56 @@
     $('#terminal-font').onchange=()=>{terminal.set($('#terminal-font').value,Number($('#terminal-size').value));updatePreview();};
     $('#terminal-size').onchange=()=>{terminal.set($('#terminal-font').value,Number($('#terminal-size').value));updatePreview();};
   }
+  // ---- Browser (Web Push) notifications ----
+  const pushSupported = () => window.isSecureContext && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+  const iosNeedsHomeScreen = () => /iPhone|iPad|iPod/.test(navigator.userAgent) && !navigator.standalone && !matchMedia('(display-mode: standalone)').matches;
+  function deviceName() {
+    const ua = navigator.userAgent;
+    const platform = /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) ? 'iPad' : /Android/.test(ua) ? 'Android' : /Windows/.test(ua) ? 'Windows' : /Mac OS X/.test(ua) ? 'Mac' : /Linux/.test(ua) ? 'Linux' : 'Device';
+    const browser = /Edg\//.test(ua) ? 'Edge' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'browser';
+    return `${platform} · ${matchMedia('(display-mode: standalone)').matches || navigator.standalone ? 'Hilait app' : browser}`;
+  }
+  function pushKey(text) { const raw = atob((text + '='.repeat((4 - text.length % 4) % 4)).replace(/-/g, '+').replace(/_/g, '/')); return Uint8Array.from(raw, c => c.charCodeAt(0)); }
+  async function pushSubscription() { if (!pushSupported()) return null; const registration = await navigator.serviceWorker.getRegistration('/'); return registration ? registration.pushManager.getSubscription() : null; }
+  async function enablePush() {
+    if ((await Notification.requestPermission()) !== 'granted') throw new Error('Notifications are blocked for Hilait. Allow them in your browser or phone settings, then try again.');
+    const {publicKey} = await api('/api/push');
+    const registration = await navigator.serviceWorker.register('/sw.js', {scope: '/'}); await navigator.serviceWorker.ready;
+    let subscription = await registration.pushManager.getSubscription();
+    if (subscription && subscription.options?.applicationServerKey && btoa(String.fromCharCode(...new Uint8Array(subscription.options.applicationServerKey))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') !== publicKey) { await subscription.unsubscribe(); subscription = null; }
+    subscription ||= await registration.pushManager.subscribe({userVisibleOnly: true, applicationServerKey: pushKey(publicKey)});
+    return api('/api/push/devices', 'POST', {...subscription.toJSON(), name: deviceName()});
+  }
+  async function disablePush() { const subscription = await pushSubscription(); if (!subscription) return; await api('/api/push/devices/remove', 'POST', {endpoint: subscription.endpoint}); await subscription.unsubscribe(); }
+  if (pushSupported()) {
+    navigator.serviceWorker.register('/sw.js', {scope: '/'}).catch(() => {});
+    navigator.serviceWorker.addEventListener('message', event => { if (event.data?.type === 'hilait-push-resubscribe' && token && Notification.permission === 'granted') enablePush().catch(() => {}); });
+  }
+  async function pushSection(box) {
+    const area = $('#push-area'); if (!area) return;
+    if (!pushSupported()) { area.innerHTML = '<p class="setting-hint">This browser cannot show notifications from Hilait' + (window.isSecureContext ? '.' : ': open Hilait over HTTPS.') + '</p>'; return; }
+    if (iosNeedsHomeScreen()) { area.innerHTML = '<p class="setting-hint">On iPhone and iPad, notifications work only in the Home Screen app: tap Share, then Add to Home Screen, open Hilait from there and come back here.</p>'; return; }
+    let settings, subscription;
+    try { [settings, subscription] = await Promise.all([api('/api/push'), pushSubscription()]); } catch (error) { area.innerHTML = `<p class="error">${escaped(error.message)}</p>`; return; }
+    if (!box.isConnected) return;
+    const blocked = Notification.permission === 'denied';
+    const here = subscription && Notification.permission === 'granted' ? subscription.endpoint : null;
+    const devices = settings.devices.map(device => `<li class="push-device"><span><strong>${escaped(device.name)}</strong><small>Added ${escaped(new Date(device.created_utc).toLocaleDateString())}${device.last_sent_utc ? ` · last notified ${escaped(new Date(device.last_sent_utc).toLocaleString())}` : ''}</small></span><span class="push-device-actions"><button type="button" data-push-test="${escaped(device.id)}">Test</button><button type="button" data-push-remove="${escaped(device.id)}">Remove</button></span></li>`).join('');
+    area.innerHTML = `<div class="setting-row"><span><strong>This device</strong><small>${blocked ? 'Notifications are blocked for Hilait in this browser’s settings.' : here ? 'Notifications are on.' : 'Notifications are off.'}</small></span>${here ? '<button type="button" id="push-off">Turn off</button>' : `<button type="button" class="primary" id="push-on" ${blocked ? 'disabled' : ''}>Turn on notifications</button>`}</div>${devices ? `<ul class="push-devices">${devices}</ul>` : '<p class="setting-hint">No device receives browser notifications yet.</p>'}`;
+    const rerender = () => pushSection(box);
+    $('#push-on')?.addEventListener('click', async () => { try { await enablePush(); toast('Notifications are on for this device'); } catch (error) { toast(error.message, true); } rerender(); });
+    $('#push-off')?.addEventListener('click', async () => { try { await disablePush(); toast('Notifications are off for this device'); } catch (error) { toast(error.message, true); } rerender(); });
+    area.querySelectorAll('[data-push-test]').forEach(button => button.onclick = async () => { try { await api(`/api/push/devices/${encodeURIComponent(button.dataset.pushTest)}/test`, 'POST', {}); toast('Test notification sent'); } catch (error) { toast(error.message, true); } rerender(); });
+    area.querySelectorAll('[data-push-remove]').forEach(button => button.onclick = async () => { try { await api('/api/push/devices/remove', 'POST', {id: button.dataset.pushRemove}); toast('Device removed'); } catch (error) { toast(error.message, true); } rerender(); });
+  }
   async function notificationSettings() {
     const box=$('#settings-content');box.innerHTML='<p>Loading notification settings…</p>';
     let saved;try{saved=await api('/api/notifications/ntfy');}catch(error){box.innerHTML=`<p class="error">${escaped(error.message)}</p>`;return;}
     if(!box.isConnected||!$('#modal .settings-nav button[data-tab="notifications"]')?.classList.contains('active'))return;
-    box.innerHTML=`<p>ntfy can notify you about access requests and low review scores. Score thresholds are set in Activity review.</p><form id="ntfy-form"><label class="setting-row toggle">Notify about access requests<input name="enabled" type="checkbox" ${saved.enabled?'checked':''}></label><div class="form-grid">${field('ntfy server URL','server_url',saved.server_url,'url','placeholder="https://ntfy.sh"')}${field('Topic','topic',saved.topic,'text','autocomplete="off"')}${field('Hilait URL reachable from your phone','hilait_url',saved.hilait_url,'url','class="full" placeholder="https://hilait.example"')}${field(saved.has_token?'ntfy access token (leave blank to keep saved token)':'ntfy access token (if required)','token','','password','autocomplete="new-password"')}<label class="toggle">Remove saved ntfy token<input name="clear_token" type="checkbox"></label></div><p class="setting-hint">Use a private topic. Access request notifications include the agent, machine, file scope and a short purpose preview. Review alerts include scores and a short summary. Your phone must be able to reach the Hilait URL over HTTPS. Save before sending a test.</p><div class="actions"><button type="button" id="ntfy-test">Send test</button><button type="submit" class="primary">Save settings</button></div></form>`;
+    box.innerHTML=`<h3>Browser notifications</h3><p>Get access requests, sudo approvals, agent token requests and low review scores as notifications on this phone or computer, like any website. Tapping one opens Hilait on that request.</p><div id="push-area"><p>Checking this device…</p></div><h3>ntfy</h3><p>ntfy can notify you about access requests and low review scores. Score thresholds are set in Activity review.</p><form id="ntfy-form"><label class="setting-row toggle">Notify about access requests<input name="enabled" type="checkbox" ${saved.enabled?'checked':''}></label><div class="form-grid">${field('ntfy server URL','server_url',saved.server_url,'url','placeholder="https://ntfy.sh"')}${field('Topic','topic',saved.topic,'text','autocomplete="off"')}${field('Hilait URL reachable from your phone','hilait_url',saved.hilait_url,'url','class="full" placeholder="https://hilait.example"')}${field(saved.has_token?'ntfy access token (leave blank to keep saved token)':'ntfy access token (if required)','token','','password','autocomplete="new-password"')}<label class="toggle">Remove saved ntfy token<input name="clear_token" type="checkbox"></label></div><p class="setting-hint">Use a private topic. Access request notifications include the agent, machine, file scope and a short purpose preview. Review alerts include scores and a short summary. Your phone must be able to reach the Hilait URL over HTTPS. Save before sending a test.</p><div class="actions"><button type="button" id="ntfy-test">Send test</button><button type="submit" class="primary">Save settings</button></div></form>`;
     const form=$('#ntfy-form');form.onsubmit=async e=>{e.preventDefault();try{await api('/api/notifications/ntfy','PUT',{...formData(form),enabled:form.enabled.checked,clear_token:form.clear_token.checked});toast('Notification settings saved');await notificationSettings();}catch(error){toast(error.message,true);}};
     $('#ntfy-test').onclick=async()=>{try{await api('/api/notifications/ntfy/test','POST',{});toast('Test notification sent');}catch(error){toast(error.message,true);}};
+    pushSection(box);
   }
   async function passkeySettings() {
     const box=$('#settings-content');box.innerHTML='<p>Loading passkeys…</p>';

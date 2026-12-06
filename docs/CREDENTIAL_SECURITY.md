@@ -26,6 +26,7 @@ this root boundary.
 | Data | At-rest protection |
 | --- | --- |
 | Saved machine names, hosts, usernames, settings, and trusted SSH host fingerprints | The complete `connections.json` and `known-hosts.json` records use Fernet authenticated encryption with a key derived from the active 160-bit OTP seed. The seed is itself encrypted under the master key. |
+| Browser notification key and devices (`push.enc`) | Encrypted under the master key: Hilait's VAPID signing key and each device's push endpoint and encryption keys. Notification contents are encrypted for each device before they reach the browser vendor's push service. |
 | Uploaded SSH private key | The key file's text is encrypted under the master key, like a saved password, and stored inside the encrypted connection profile. It is never returned by the profile API (only its type, SHA-256 fingerprint and whether it is passphrase-protected), is parsed only in memory when a session opens, and is never written to disk unencrypted. A passphrase-protected key keeps its own encryption too. |
 | Saved SSH password or private-key passphrase, saved sudo password | Each secret is encrypted under the independent 256-bit random master key, then stored inside the encrypted connection profile. Neither the password nor passphrase is returned by the profile API. |
 | Machine authorizations | The complete `authorizations.json` record uses the OTP-seed-derived connection key. |

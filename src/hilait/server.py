@@ -27,6 +27,7 @@ from .agents import (AGENT_WARNING, ELEVATED_WARNING, AgentRuntime, ENDED, SCOPE
 from .admin_auth import AdminAuth, RateLimitError
 from .enrollment import AgentEnrollment
 from .files import FileService
+from .push import WebPush
 from .ntfy import NtfyNotifier
 from .review import AUTO_BATCH, ENDPOINTS, Reviewer
 from .keys import describe_private_key
@@ -70,7 +71,8 @@ class Runtime:
         self.agents = AgentRuntime(self.store, self.audit, self.sessions, self.files, self.transfers)
         self.enrollment = AgentEnrollment(self.store, self.audit)
         self.ntfy = NtfyNotifier(self.store, self.audit)
-        self.agents.on_pending = self.ntfy.notify_pending
+        self.push = WebPush(self.store, self.audit)
+        self.agents.on_pending = self.notify_pending
         self.reviewer = Reviewer(self.store, self.audit)
         self.sudo_requests: dict[str, tuple[dict, asyncio.Future]] = {}
         self.sudo_consents: set[str] = set()
@@ -78,6 +80,10 @@ class Runtime:
         restored = self.updates.load_handoff()
         if restored:
             self.audit.write("hilait_update_sessions_restored", {}, {"sessions": restored, "version": __version__})
+
+    async def notify_pending(self, grant) -> None:
+        """Pending access request: tell ntfy and every browser that turned notifications on."""
+        await asyncio.gather(self.ntfy.notify_pending(grant), self.push.notify_pending(grant), return_exceptions=True)
 
     def prune_activity(self, reviewing: set[str] | None = None) -> dict:
         active = {grant.id for grant in self.agents.grants.values() if grant.state not in ENDED}
@@ -255,7 +261,11 @@ def create_app(root: Path | None = None) -> FastAPI:
                 handled[grant_id] = result["reviewed_utc"]
                 runtime.store.write("review-revocations.json", handled)
             if not previous or previous.get("reviewed_utc") != result["reviewed_utc"]:
-                await runtime.ntfy.notify_review(grant_id, result, runtime.reviewer.settings()["alert_thresholds"])
+                thresholds = runtime.reviewer.settings()["alert_thresholds"]
+                await runtime.ntfy.notify_review(grant_id, result, thresholds)
+                context = next((record.get("context", {}) for record in runtime.audit.session(grant_id)
+                                if record.get("context", {}).get("agent")), {"grant": grant_id})
+                await runtime.push.notify_review(grant_id, result, thresholds, context)
             return result
 
     def admin(authorization: str | None = Header(default=None)) -> None:
@@ -343,6 +353,17 @@ def create_app(root: Path | None = None) -> FastAPI:
     async def index():
         html = (STATIC / "index.html").read_text(encoding="utf-8").replace("{{VERSION}}", app.version).replace("{{BUILD}}", app.state.build)
         return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+
+    @app.get("/sw.js")
+    async def service_worker():
+        # Served from the root so the worker's scope covers the whole app (needed for push and clicks).
+        return Response((STATIC / "sw.js").read_text(encoding="utf-8"), media_type="text/javascript",
+                        headers={"Cache-Control": "no-cache"})
+
+    @app.get("/manifest.webmanifest")
+    async def manifest():
+        return Response((STATIC / "manifest.webmanifest").read_text(encoding="utf-8").replace("{{VERSION}}", app.version),
+                        media_type="application/manifest+json", headers={"Cache-Control": "no-cache"})
 
     @app.get("/approve/{grant_id}")
     async def approval_page(grant_id: uuid.UUID):
@@ -494,6 +515,27 @@ def create_app(root: Path | None = None) -> FastAPI:
         await runtime.ntfy.test()
         return {"sent": True}
 
+    @app.get("/api/push", dependencies=[Depends(admin)])
+    async def push_settings(response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        return runtime.push.public_settings()
+
+    @app.post("/api/push/devices", dependencies=[Depends(admin)])
+    async def add_push_device(payload: dict):
+        return runtime.push.subscribe(payload)
+
+    @app.post("/api/push/devices/remove", dependencies=[Depends(admin)])
+    async def remove_push_device(payload: dict):
+        # Remove by id (from the device list) or by endpoint (this browser turning notifications off).
+        removed = (runtime.push.remove(str(payload["id"])) if payload.get("id")
+                   else runtime.push.remove_endpoint(str(payload.get("endpoint", ""))))
+        return {"removed": removed}
+
+    @app.post("/api/push/devices/{device_id}/test", dependencies=[Depends(admin)])
+    async def test_push_device(device_id: str):
+        await runtime.push.test(device_id)
+        return {"sent": True}
+
     @app.get("/api/state", dependencies=[Depends(admin)])
     async def state():
         return runtime.state()
@@ -508,6 +550,7 @@ def create_app(root: Path | None = None) -> FastAPI:
                                            request.client.host if request.client else "unknown")
         runtime.agents._notify({"type": "agent_token_request"})
         asyncio.create_task(runtime.ntfy.notify_agent_token(result))
+        asyncio.create_task(runtime.push.notify_agent_token(result))
         return result
 
     @app.post("/api/agent-enrollment/{request_id}/status")
@@ -1263,6 +1306,7 @@ async def _sudo(runtime: Runtime, grant, command: str, reason: str) -> dict:
                 "command": command, "reason": reason, "hasSavedPassword": bool(saved)}
         runtime.sudo_requests[request_id] = (item, future)
         runtime.agents._notify({"type": "sudo_request", "request": item})
+        asyncio.create_task(runtime.push.notify_sudo(item))
         try:
             decision = await asyncio.wait_for(future, 600)
         finally:

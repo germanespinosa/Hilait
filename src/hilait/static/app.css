@@ -406,3 +406,12 @@ input[type="file"]::file-selector-button { font: inherit; margin-right: 10px; pa
 .push-device small { color: var(--muted); }
 .push-device-actions { display: flex; gap: 6px; flex-shrink: 0; }
 #push-area .setting-row small { display: block; color: var(--muted); }
+
+/* Generated keys and their setup dialog */
+.public-key { width: 100%; min-height: 0; height: auto; font-family: var(--font-mono); font-size: 12px; word-break: break-all; resize: none; }
+#setup-copy { margin-right: 8px; }
+.key-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+.setup-steps { display: grid; gap: 10px; margin: 6px 0 14px; padding-left: 20px; }
+.setup-command { margin: 6px 0 0; padding: 8px 10px; font-family: var(--font-mono); font-size: 13px; white-space: pre-wrap; word-break: break-all; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); }
+.setup-manual { margin-bottom: 14px; }
+.setup-manual summary { cursor: pointer; color: var(--muted); }

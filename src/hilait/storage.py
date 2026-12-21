@@ -252,7 +252,8 @@ class Store:
                 "capabilities": ["terminal", "files"] + ([] if profile.get("platform") == "windows" else ["sudo", "chmod", "symlink"]),
             }
         return {**{k: v for k, v in profile.items() if k not in {"secret", "sudo_secret", "elevated_secret", "elevated_sudo_secret",
-                                                                 "private_key_data", "elevated_private_key_data"}},
+                                                                 "private_key_data", "elevated_private_key_data",
+                                                                 "setup_password_hash", "elevated_setup_password_hash"}},
                 "has_saved_secret": bool(profile.get("secret")),
                 "has_uploaded_key": bool(profile.get("private_key_data")),
                 "has_uploaded_elevated_key": bool(profile.get("elevated_private_key_data")),

@@ -6,8 +6,8 @@ lives, and the invariants that changes must preserve. The user-facing
 behaviour is documented in [README.md](../README.md); credential handling is
 documented in [CREDENTIAL_SECURITY.md](CREDENTIAL_SECURITY.md).
 
-*Last reviewed for package version **0.1.67** (browser notifications, installable app),
-2026-12-06.* Update this file
+*Last reviewed for package version **0.1.68** (generated keys and setup scripts),
+2026-12-21.* Update this file
 whenever a change alters the architecture, an API, a stored file, or an
 invariant listed below.
 
@@ -55,7 +55,8 @@ src/hilait/
   server.py        FastAPI app factory, Runtime wiring, all HTTP/WebSocket routes, agent tool dispatch, managed sudo
   storage.py       Store (encrypted JSON files, master key, agents) and Audit (hash-chained encrypted records)
   admin_auth.py    TOTP (RFC 6238) login, browser sessions, OTP seed lifecycle, rate limiting
-  keys.py          Parse/validate uploaded SSH private keys into Paramiko keys (in memory only)
+  keys.py          Parse/validate uploaded SSH private keys into Paramiko keys (in memory only); generate_keypair() for generated Ed25519 keys
+  setup_scripts.py Setup scripts for generated keys (POSIX sh / PowerShell: new or existing account, sudo choice) and sha512_crypt
   sessions.py      SSH sessions (Paramiko PTY), host-key trust policy, output buffer, screen snapshots
   files.py         Audited SFTP operations and collision-safe copy/upload/download
   security.py      ASGI middleware: security headers (frame/sniff/referrer/permissions, HSTS over HTTPS) and 2 MiB body limit
@@ -252,7 +253,18 @@ elevated}`.
   passphrase unless one is sent with it and bumps the tier's credential
   revision. `SessionManager.open` decrypts and parses it in a worker thread
   and passes `pkey=` to Paramiko; it is never written to disk.
-* `Store.public_profile` strips secrets and uploaded keys (adds
+* Generated keys: `key_source: "generate"` makes `save_profile` call
+  `keys.generate_keypair` (Ed25519) and store the private key like an upload,
+  with `private_key_info = {type, fingerprint, encrypted: false, generated:
+  true, public}`; it is kept on later saves unless `<prefix>generate_key: true`.
+  For a single-account or elevated Unix account with no saved sudo password,
+  it also generates a random sudo password (saved in `<prefix>sudo_secret`) and
+  stores its `$6$` hash in `<prefix>setup_password_hash` (dropped whenever the
+  sudo password changes). `GET /api/profiles/{id}/setup-script?account=login|
+  elevated` renders `setup_scripts.unix_script` / `windows_script` (values are
+  character-checked before interpolation; role = single | normal | elevated;
+  normal never gets sudo) and audits `setup_script_downloaded`.
+* `Store.public_profile` strips secrets, uploaded keys and `setup_password_hash` (adds
   `has_saved_*` and `has_uploaded_key`/`has_uploaded_elevated_key` flags);
   `public_profile(agent=True)` exposes only id, name, platform,
   capabilities.
@@ -409,7 +421,7 @@ depending on `sudo_policy` (`runtime.sudo_consents`, in memory).
   `copy_completed`, `access_requested`, `access_state_changed`,
   `sudo_requested/output`, `automatic_approval_*`, `agent_token_*`,
   `notification_*`, `activity_reviewed`, `review_access_revoked`,
-  `agent_idle_timeout`, `access_request_unreachable`, `push_device_added/removed`, `session_log_deleted`, `activity_retention_applied`,
+  `agent_idle_timeout`, `access_request_unreachable`, `push_device_added/removed`, `setup_script_downloaded`, `session_log_deleted`, `activity_retention_applied`,
   `transfer_settings_changed`, `transfer_file_uploaded/downloaded`,
   `transfer_item_deleted`.
 
@@ -594,7 +606,7 @@ hilait serve --open          # local run on http://127.0.0.1:8765
   `test_tiered_access`, `test_transfers`, `test_review`, `test_storage`,
   `test_security_storage`, `test_admin_auth`, `test_agent_enrollment`,
   `test_ntfy`, `test_lan`, `test_mcp`, `test_build_info`,
-  `test_profile_shell`, `test_pending_requests`, `test_push`, `test_reachability`, `test_uploaded_keys` (fixture accepts an optional
+  `test_profile_shell`, `test_pending_requests`, `test_push`, `test_generated_keys` (runs the Unix setup script for real when root), `test_reachability`, `test_uploaded_keys` (fixture accepts an optional
   authorized_keys path for key login).
 * Versioning: bump `version` in `pyproject.toml` **and** `__version__` in
   `src/hilait/__init__.py` together on each user-visible change (history

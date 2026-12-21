@@ -181,9 +181,40 @@
     const uploaded = elevated ? p.has_uploaded_elevated_key : p.has_uploaded_key;
     const saved = !uploaded ? '' : info?.type ? `Saved key: ${escaped(info.type)} · ${escaped(info.fingerprint)}${info.encrypted ? ' · passphrase-protected' : ''}. Choose a file only to replace it.`
       : 'Saved key: passphrase-protected (type shown once its passphrase is saved). Choose a file only to replace it.';
-    return `<div class="full key-choice" id="${prefix}-key-path"><label>${elevated ? 'Elevated private key' : 'Private key'}<select name="${name}key_source"><option value="upload">Upload a key file</option><option value="path">Use a key file already on the Hilait server</option></select></label>
+    const generated = info?.generated && authMethod(p, elevated) === 'key';
+    const generatePanel = generated
+      ? `<p class="setting-hint">Hilait's key for this account: ${escaped(info.type)} · ${escaped(info.fingerprint)}. The private key never leaves Hilait.</p><textarea class="public-key" readonly rows="3" aria-label="Public key">${escaped(info.public)}</textarea><div class="key-actions"><button type="button" data-setup-script="${elevated ? 'elevated' : 'login'}">Setup script…</button><button type="button" data-copy-public="${escaped(info.public)}">Copy public key</button></div><label class="toggle setting-row">Replace it with a new key when I save<input type="checkbox" name="${name}generate_key"></label>`
+      : '<p class="setting-hint">Hilait creates an Ed25519 key when you save and gives you a setup script to run on the machine. The script asks whether to use a new or an existing account and whether that account gets sudo. The private key never leaves Hilait.</p>';
+    return `<div class="full key-choice" id="${prefix}-key-path"><label>${elevated ? 'Elevated private key' : 'Private key'}<select name="${name}key_source"><option value="generate">Generate a key for this connection (recommended)</option><option value="upload">Upload a key file</option><option value="path">Use a key file already on the Hilait server</option></select></label>
+      <div id="${prefix}-key-generate">${generatePanel}</div>
       <div id="${prefix}-key-upload"><label>${elevated ? 'Elevated private key file' : 'Private key file'}<input type="file" name="${name}private_key_file"></label><p class="setting-hint">${saved || 'OpenSSH or PEM private key (RSA, ECDSA or Ed25519), for example id_ed25519. It is stored encrypted and never shown again.'}</p></div>
       <div id="${prefix}-key-server">${field(elevated ? 'Elevated private key path on Hilait server' : 'Private key path on Hilait server', name + 'private_key', (elevated ? p.elevated_private_key : p.private_key) || '')}<p class="setting-hint">Enter a path readable by the Hilait service account.</p></div></div>`;
+  }
+  async function setupDialog(profile, account) {
+    const elevated = account === 'elevated';
+    const info = elevated ? profile.elevated_private_key_info : profile.private_key_info;
+    const username = elevated ? profile.elevated_username : profile.username;
+    const windows = profile.platform === 'windows';
+    const role = elevated ? 'elevated' : profile.access_mode === 'tiered' ? 'normal' : 'single';
+    let script = '', filename = 'hilait-setup';
+    try {
+      const response = await fetch(`/api/profiles/${encodeURIComponent(profile.id)}/setup-script?account=${account}`, {headers: {Authorization: 'Bearer ' + token}});
+      if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || `Could not build the script (${response.status})`);
+      script = await response.text(); filename = /filename="([^"]+)"/.exec(response.headers.get('Content-Disposition') || '')?.[1] || filename;
+    } catch (error) { toast(error.message, true); return; }
+    const run = windows ? `powershell -ExecutionPolicy Bypass -File .\\${filename}` : `sudo sh ${filename}`;
+    const sudoStep = windows ? `whether <strong>${escaped(username)}</strong> becomes an administrator`
+      : role === 'normal' ? 'nothing about sudo: this is the restricted account, so it gets none'
+      : `sudo: <em>none</em>, <em>with a password</em> (Hilait ${(elevated ? profile.has_saved_elevated_sudo_secret : profile.has_saved_sudo_secret) ? 'already saved a sudo password for this account' : 'needs the password in the connection’s sudo field'}; agents need your approval for every sudo command), or <em>passwordless</em> (agents can run anything as root without asking you)`;
+    openModal(head(`Install Hilait's key on ${profile.name}`, `${escaped(username)} · ${escaped(info?.fingerprint || '')}`) + `<ol class="setup-steps">
+        <li>Download the setup script, or copy it and save it as <code>${escaped(filename)}</code>.</li>
+        <li>On ${escaped(profile.name)}, run it ${windows ? 'in PowerShell opened with <strong>Run as administrator</strong>' : 'as root'}:<pre class="setup-command">${escaped(run)}</pre></li>
+        <li>It asks whether to use a <strong>new</strong> or an <strong>existing</strong> account (it suggests <strong>${escaped(username)}</strong>), and ${sudoStep}.</li>
+        <li>Then connect to ${escaped(profile.name)} here and trust its host key.</li></ol>
+      <details class="setup-manual"><summary>Install it by hand instead</summary><p class="setting-hint">Add this line to ${windows ? 'the account’s <code>.ssh\\authorized_keys</code> (administrators: <code>C:\\ProgramData\\ssh\\administrators_authorized_keys</code>)' : `<code>~${escaped(username)}/.ssh/authorized_keys</code>`}:</p><textarea class="public-key" readonly rows="3">${escaped(info?.public || '')}</textarea></details>
+      <div class="modal-actions"><button type="button" id="setup-copy">Copy script</button><button type="button" class="primary" id="setup-download">Download script</button></div>`, true);
+    $('#setup-download').onclick = () => { const url = URL.createObjectURL(new Blob([script], {type: 'text/plain'})); const a = document.createElement('a'); a.href = url; a.download = filename; a.click(); setTimeout(() => URL.revokeObjectURL(url), 5000); };
+    $('#setup-copy').onclick = () => action(async () => { await navigator.clipboard.writeText(script); toast('Setup script copied'); });
   }
   function connect(profileId) {
     const profile = state.profiles.find(p => p.id === profileId); if (!profile) return;
@@ -285,17 +316,21 @@
     form.access_mode.value = p.access_mode || 'legacy';
     form.auth_method.value = authMethod(p, false);
     form.elevated_auth_method.value = authMethod(p, true);
-    form.key_source.value = p.has_uploaded_key || !p.private_key ? 'upload' : 'path';
-    form.elevated_key_source.value = p.has_uploaded_elevated_key || !p.elevated_private_key ? 'upload' : 'path';
+    const keySource = (info, uploaded, path) => info?.generated ? 'generate' : uploaded ? 'upload' : path ? 'path' : 'generate';
+    form.key_source.value = keySource(p.private_key_info, p.has_uploaded_key, p.private_key);
+    form.elevated_key_source.value = keySource(p.elevated_private_key_info, p.has_uploaded_elevated_key, p.elevated_private_key);
+    form.querySelectorAll('[data-copy-public]').forEach(button => button.onclick = () => action(async () => { await navigator.clipboard.writeText(button.dataset.copyPublic); toast('Public key copied'); }));
+    form.querySelectorAll('[data-setup-script]').forEach(button => button.onclick = () => setupDialog(p, button.dataset.setupScript));
     const updateAuth = () => { for (const [prefix, name] of [['primary',''],['elevated','elevated_']]) {
       const elevated=prefix==='elevated'; const method=form[name+'auth_method'].value; const key=method==='key';
       const needed=!elevated || (form.access_mode.value==='tiered' && !!form.elevated_username.value.trim());
-      const original=authMethod(p, elevated); const upload=form[name+'key_source'].value==='upload';
+      const original=authMethod(p, elevated); const source=form[name+'key_source'].value; const upload=source==='upload'; const generate=source==='generate';
       const fileInput=form[name+'private_key_file']; const replacing=key && upload && fileInput.files.length>0;
       const uploadedBefore=(elevated?p.has_uploaded_elevated_key:p.has_uploaded_key) && original==='key';
       $(`#${prefix}-key-path`).classList.toggle('hidden',!key);
-      $(`#${prefix}-key-upload`).classList.toggle('hidden',!upload); $(`#${prefix}-key-server`).classList.toggle('hidden',upload);
-      form[name+'private_key'].required=key && !upload && needed;
+      $(`#${prefix}-key-upload`).classList.toggle('hidden',!upload); $(`#${prefix}-key-server`).classList.toggle('hidden',source!=='path'); $(`#${prefix}-key-generate`).classList.toggle('hidden',!generate);
+      $(`#${prefix}-login-secret`).classList.toggle('hidden',key && generate);  // generated keys have no passphrase
+      form[name+'private_key'].required=key && source==='path' && needed;
       fileInput.required=key && upload && needed && !uploadedBefore;
       const saved=(elevated?p.has_saved_elevated_secret:p.has_saved_secret) && original===method && !replacing;
       $(`#${prefix}-login-secret label`).firstChild.textContent=`${elevated?(key?'Elevated private-key passphrase':'Elevated SSH password'):(key?'Private-key passphrase':'SSH password')} (optional${saved?', saved value kept if blank':replacing?', the previous passphrase is not kept':''})`;
@@ -307,7 +342,9 @@
     const updateTier = () => { const windows=form.platform.value==='windows'; if(windows) form.access_mode.value='legacy'; $('#account-setup').classList.toggle('hidden',windows); const tiered=form.access_mode.value==='tiered'; $('#primary-account-heading').textContent=tiered?'Normal SSH account':'SSH account'; $('#primary-agent-label').firstChild.textContent=tiered?'Agents allowed to request normal access':'Agents allowed to request this account'; $('#normal-confirm').classList.toggle('hidden',!tiered); $('#single-sudo').classList.toggle('hidden',tiered||windows); $('#elevated-fields').classList.toggle('hidden',!tiered); form.normal_unprivileged_confirmed.required=tiered; updateAuth(); };
     form.access_mode.onchange=updateTier; form.platform.onchange=updateTier; updateTier();
     form.username.oninput=()=>{if(p.username&&form.username.value!==p.username)form.normal_unprivileged_confirmed.checked=false;};
-    form.onsubmit = event => { event.preventDefault(); const invalid=[...form.elements].find(input=>input.willValidate&&!input.checkValidity()); if(invalid){showTab(invalid.closest('[data-connection-panel]')?.dataset.connectionPanel||'details');invalid.reportValidity();return;} const data = formData(form); data.id = p.id; data.port = Number(data.port); data.agent_idle_timeout_minutes = Number(data.agent_idle_timeout_minutes); data.allowed_agent_ids = data.agent_access === 'all' ? null : [...$('#agent-choices').querySelectorAll('input:checked')].map(el => el.value); data.elevated_allowed_agent_ids=[...$('#elevated-agent-choices').querySelectorAll('input:checked')].map(el=>el.value); data.normal_unprivileged_confirmed=form.normal_unprivileged_confirmed.checked; delete data.agent_access; for(const key of ['secret','sudo_secret','elevated_secret','elevated_sudo_secret'])if(!data[key])delete data[key]; action(async () => { for (const name of ['','elevated_']) { delete data[name+'private_key_file']; const file=form[name+'private_key_file'].files[0]; if (data[name+'auth_method']==='key' && data[name+'key_source']==='upload' && file) { if (file.size>32768) throw new Error('That file is too large to be an SSH private key.'); data[name+'private_key_upload']=await file.text(); } } const saved = await api('/api/profiles', 'POST', data); selectedProfile = saved.id; closeModal(); }); };
+    form.onsubmit = event => { event.preventDefault(); const invalid=[...form.elements].find(input=>input.willValidate&&!input.checkValidity()); if(invalid){showTab(invalid.closest('[data-connection-panel]')?.dataset.connectionPanel||'details');invalid.reportValidity();return;} const data = formData(form); data.id = p.id; data.port = Number(data.port); data.agent_idle_timeout_minutes = Number(data.agent_idle_timeout_minutes); data.allowed_agent_ids = data.agent_access === 'all' ? null : [...$('#agent-choices').querySelectorAll('input:checked')].map(el => el.value); data.elevated_allowed_agent_ids=[...$('#elevated-agent-choices').querySelectorAll('input:checked')].map(el=>el.value); data.normal_unprivileged_confirmed=form.normal_unprivileged_confirmed.checked; delete data.agent_access; for(const key of ['secret','sudo_secret','elevated_secret','elevated_sudo_secret'])if(!data[key])delete data[key]; action(async () => { for (const name of ['','elevated_']) { delete data[name+'private_key_file']; const file=form[name+'private_key_file'].files[0]; if (data[name+'auth_method']==='key' && data[name+'key_source']==='upload' && file) { if (file.size>32768) throw new Error('That file is too large to be an SSH private key.'); data[name+'private_key_upload']=await file.text(); } if (data[name+'generate_key']) data[name+'generate_key']=true; else delete data[name+'generate_key']; } const saved = await api('/api/profiles', 'POST', data); selectedProfile = saved.id; closeModal();
+      // A key Hilait just generated still has to be installed on the machine: show how right away.
+      for (const [account, before, after] of [['login', p.private_key_info, saved.private_key_info], ['elevated', p.elevated_private_key_info, saved.elevated_private_key_info]]) { if (after?.generated && after.fingerprint !== before?.fingerprint) { setupDialog(saved, account); break; } } }); };
     requestAnimationFrame(()=>form.querySelector('[name="name"]')?.focus());
   }
 

@@ -4,7 +4,7 @@
     {
       "version": "0.1.70",
       "date": "2026-12-21",
-      "commit": "",
+      "commit": "638881f2d872f7c317e796693636d68cadcd9938",
       "notes": [
         "Agent file writes with overwrite now create the file if it does not exist, instead of failing.",
         "Overwriting a file now replaces its whole content; before, a shorter write left the end of the old file behind. Large files are still written in chunks, continuing at an offset."

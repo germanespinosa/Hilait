@@ -6,7 +6,7 @@ lives, and the invariants that changes must preserve. The user-facing
 behaviour is documented in [README.md](../README.md); credential handling is
 documented in [CREDENTIAL_SECURITY.md](CREDENTIAL_SECURITY.md).
 
-*Last reviewed for package version **0.1.68** (generated keys and setup scripts),
+*Last reviewed for package version **0.1.69** (typing the saved sudo password),
 2026-12-21.* Update this file
 whenever a change alters the architecture, an API, a stored file, or an
 invariant listed below.

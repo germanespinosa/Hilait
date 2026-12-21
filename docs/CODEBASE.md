@@ -264,6 +264,14 @@ elevated}`.
   elevated` renders `setup_scripts.unix_script` / `windows_script` (values are
   character-checked before interpolation; role = single | normal | elevated;
   normal never gets sudo) and audits `setup_script_downloaded`.
+* Typing the saved sudo password for the human: `GET /api/sessions/{id}/sudo-password`
+  returns `{available, reason}` or `{available, confirm, prompt}`; `POST` (step-up
+  action `sudo_password`, always elevated, or `{code}` when OTP is the
+  confirmation) writes the decrypted `sudo_secret` + newline through
+  `sessions.write(..., human=True)` and audits `sudo_password_typed`. Only
+  sessions you opened yourself (`grant_id is None`, owner `You`) qualify, and only
+  while `SessionManager.waiting_for_password` sees a `...password...:` prompt as
+  the last output line. `state()` marks such sessions with `sudoPassword: true`.
 * `Store.public_profile` strips secrets, uploaded keys and `setup_password_hash` (adds
   `has_saved_*` and `has_uploaded_key`/`has_uploaded_elevated_key` flags);
   `public_profile(agent=True)` exposes only id, name, platform,
@@ -421,7 +429,7 @@ depending on `sudo_policy` (`runtime.sudo_consents`, in memory).
   `copy_completed`, `access_requested`, `access_state_changed`,
   `sudo_requested/output`, `automatic_approval_*`, `agent_token_*`,
   `notification_*`, `activity_reviewed`, `review_access_revoked`,
-  `agent_idle_timeout`, `access_request_unreachable`, `push_device_added/removed`, `setup_script_downloaded`, `session_log_deleted`, `activity_retention_applied`,
+  `agent_idle_timeout`, `access_request_unreachable`, `push_device_added/removed`, `setup_script_downloaded`, `sudo_password_typed`, `session_log_deleted`, `activity_retention_applied`,
   `transfer_settings_changed`, `transfer_file_uploaded/downloaded`,
   `transfer_item_deleted`.
 
@@ -665,3 +673,7 @@ hilait serve --open          # local run on http://127.0.0.1:8765
     allowlist in `push.endpoint_allowed` (HTTPS, port 443, known hosts), so the
     subscription API cannot turn Hilait into a request proxy; payloads are always
     encrypted per device and carry no secrets.
+16. The saved sudo password is typed only into the human's own sessions (never a
+    grant's session, so agents still go through `request_sudo` approval), only at
+    a visible password prompt, only after a passkey/code check, and is never sent
+    to the browser or written to the audit log in clear.

@@ -48,6 +48,15 @@ async def shell(process):
             if not line or line.strip() == 'exit':
                 process.exit(0)
                 return
+            if line.strip().startswith('sudo '):
+                # Emulate an interactive sudo password prompt (input is not echoed, like the real one).
+                process.stdout.write('[sudo] password for harbor-test: ')
+                process.channel.set_echo(False)
+                supplied = await process.stdin.readline()
+                process.channel.set_echo(True)
+                process.stdout.write('\r\n' + ('sudo accepted\r\n' if supplied.strip() == 'fixture-sudo-secret'
+                                                else 'Sorry, try again.\r\n'))
+                continue
             process.stdout.write('echo: ' + line)
         except asyncssh.TerminalSizeChanged:
             pass

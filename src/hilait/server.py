@@ -118,7 +118,10 @@ class Runtime:
                           "connection": session.profile["name"], "owner": session.owner,
                           "purpose": session.purpose, "createdUtc": session.created_utc,
                           "state": session.state, "grant": session.grant_id,
-                          "privilege": session.profile.get("privilege", "legacy")}
+                          "privilege": session.profile.get("privilege", "legacy"),
+                          # Your own session whose account has a saved sudo password: Hilait can type it for you.
+                          "sudoPassword": session.grant_id is None and session.owner == "You"
+                                          and bool(session.profile.get("sudo_secret"))}
                          for session in self.sessions.sessions.values()],
             "agents": [{k: v for k, v in agent.items() if k not in {"token", "token_hash"}}
                        for agent in self.store.agents()],
@@ -303,6 +306,9 @@ def create_app(root: Path | None = None) -> FastAPI:
             return f"{agent_id}/{profile_id}/{privilege}", privilege == "elevated"
         if action == "agent_token_approve":
             return target, False
+        if action == "sudo_password":
+            runtime.sessions.get(target)
+            return target, True  # types a root-capable password
         if action == "hilait_update":
             if not VERSION_PATTERN.fullmatch(target):
                 raise ValueError("Choose a version from the list.")
@@ -542,6 +548,49 @@ def create_app(root: Path | None = None) -> FastAPI:
                             {"account": account, "fingerprint": info.get("fingerprint")})
         return Response(text, media_type="text/plain; charset=utf-8",
                         headers={"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"})
+
+    def own_sudo_session(session_id: str):
+        """Your own terminal (not an agent's grant session) and the sudo password saved for its account."""
+        session = runtime.sessions.get(session_id)
+        if session.grant_id is not None or session.owner != "You":
+            raise PermissionError("Hilait types the sudo password only in your own sessions. Agents use request_sudo.")
+        secret = session.profile.get("sudo_secret")
+        if not secret:
+            raise ValueError("No sudo password is saved for this account.")
+        return session, secret
+
+    def sudo_password_confirmation() -> str:
+        if runtime.passkeys.required("sudo_password", elevated=True):
+            return "passkey"
+        return "code" if runtime.auth.enabled() else "none"
+
+    @app.get("/api/sessions/{session_id}/sudo-password", dependencies=[Depends(admin)])
+    async def sudo_password_status(session_id: str):
+        try:
+            own_sudo_session(session_id)
+        except (PermissionError, ValueError) as exc:
+            return {"available": False, "reason": str(exc)}
+        return {"available": True, "confirm": sudo_password_confirmation(),
+                "prompt": runtime.sessions.waiting_for_password(session_id)}
+
+    @app.post("/api/sessions/{session_id}/sudo-password")
+    async def type_sudo_password(session_id: str, payload: dict, session: str = Depends(admin)):
+        """Type the account's saved sudo password at the password prompt of your own session.
+
+        The password is never shown to the browser; Hilait writes it to the terminal only while
+        a password prompt is waiting (so it is not echoed), after a passkey or authenticator code.
+        """
+        target, secret = own_sudo_session(session_id)
+        if not runtime.sessions.waiting_for_password(session_id):
+            raise ValueError("Run the command with sudo first, then use this while it asks for the password.")
+        confirmation = sudo_password_confirmation()
+        if confirmation == "passkey":
+            require_passkey(session, "sudo_password", session_id, payload)
+        elif confirmation == "code":
+            runtime.auth.verify_code(str(payload.get("code", "")))
+        await runtime.sessions.write(session_id, (runtime.store.decrypt(secret) + "\n").encode(), human=True)
+        runtime.audit.write("sudo_password_typed", target.context(), {"confirmation": confirmation})
+        return {"typed": True}
 
     @app.get("/api/push", dependencies=[Depends(admin)])
     async def push_settings(response: Response):

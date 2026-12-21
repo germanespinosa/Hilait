@@ -144,8 +144,24 @@
     const grant = state.grants.find(g => g.session === session.id);
     const strip = $('#agent-strip'); strip.classList.toggle('hidden', !grant);
     if (grant) { strip.innerHTML = `<span>${escaped(grant.agent)} · ${escaped(grant.state)}</span><div class="actions"></div>`; const actions = strip.querySelector('.actions'); for (const [label, kind] of [['Pause','pause'], ['Take over','takeover'], ['Resume','resume'], ['Revoke','revoke']]) { if (kind === 'resume' && grant.state !== 'Paused' || ['pause','takeover'].includes(kind) && grant.state !== 'Approved' || kind === 'revoke' && ['Revoked','Closed'].includes(grant.state)) continue; const button = document.createElement('button'); button.textContent = label; button.onclick = () => action(() => api(`/api/grants/${grant.access}/${kind}`, 'POST', {})); actions.appendChild(button); } }
+    $('#sudo-password').classList.toggle('hidden', !session.sudoPassword);
     if (!terminal || terminal.sessionId !== session.id) openTerminal(session.id);
     if (!$('#files-pane').classList.contains('hidden')) loadFiles();
+  }
+  // Generated sudo passwords are known only to Hilait, so it types them for you at sudo's prompt
+  // (after a passkey or authenticator check). The password never reaches the browser.
+  async function typeSudoPassword() {
+    const sessionId = selectedSession;
+    try {
+      const status = await api(`/api/sessions/${encodeURIComponent(sessionId)}/sudo-password`);
+      if (!status.available) throw new Error(status.reason);
+      if (!status.prompt) throw new Error('Run the command with sudo first, then press Sudo password while it asks for the password.');
+      const send = async extra => { await api(`/api/sessions/${encodeURIComponent(sessionId)}/sudo-password`, 'POST', extra); toast('Sudo password typed'); terminal?.focus(); };
+      if (status.confirm !== 'code') return await send({});
+      openModal(head('Type the sudo password', 'Enter a current authenticator code. Hilait then types this account’s saved sudo password at the prompt; it is never shown.') + `<form id="sudo-password-form"><label>Authenticator code<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label><div class="actions"><button type="submit" class="primary">Type password</button></div></form>`, true);
+      const form = $('#sudo-password-form'); form.code.focus();
+      form.onsubmit = event => { event.preventDefault(); action(async () => { await send({code: form.code.value}); closeModal(); }); };
+    } catch (error) { toast(error.message, true); }
   }
   async function openTerminal(sessionId) {
     terminalSocket?.close(); terminal?.dispose(); $('#terminal').innerHTML = '';
@@ -983,6 +999,7 @@ if(data.type==='session_opened')follow(data.profile,data.session,'Session opened
   $('#new-profile').onclick=()=>profileDialog();$('#welcome-new').onclick=()=>profileDialog();$('#open-settings').onclick=()=>settings();$('#open-logs').onclick=()=>action(showLogs);
   $('#search-profiles').oninput=()=>state&&renderMachines();
   $('#terminal-close').onclick=()=>selectedSession&&disconnect(selectedSession);
+  $('#sudo-password').onclick=typeSudoPassword;
   $('#files-toggle').onclick=()=>$('#files-pane').classList.contains('hidden')?showFiles():$('#files-pane').classList.add('hidden');
   $('#files-close').onclick=()=>$('#files-pane').classList.add('hidden');
   $('#files-refresh').onclick=loadFiles;

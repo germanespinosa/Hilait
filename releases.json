@@ -2,6 +2,15 @@
   "repo": "germanespinosa/Hilait",
   "releases": [
     {
+      "version": "0.1.69",
+      "date": "2026-12-21",
+      "commit": "",
+      "notes": [
+        "New Sudo password button in the terminal toolbar for your own sessions: run a sudo command, press it while sudo asks for the password, confirm with your passkey or authenticator code, and Hilait types the saved password for you. Useful when the setup script generated a password only Hilait knows.",
+        "The password is never shown or sent to your browser, the button only works while a password prompt is on screen, and agent sessions still need request_sudo approval."
+      ]
+    },
+    {
       "version": "0.1.68",
       "date": "2026-12-21",
       "commit": "710b9fc2a3844a70ebebcfbf4278180db9ec58f7",

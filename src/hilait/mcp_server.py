@@ -139,7 +139,7 @@ def register_agent_tools(mcp: MCPServer, call: Callable[[str, dict], Awaitable[A
     async def terminal_screen(access: str) -> dict:
         return await call("terminal_screen", locals())
 
-    @mcp.tool(description="Perform an approved remote SFTP operation. Actions: list, stat, read, write, mkdir, rename, delete, chmod, symlink. Read/write chunks are at most 256 KiB. Files are never overwritten by default.")
+    @mcp.tool(description="Perform an approved remote SFTP operation. Actions: list, stat, read, write, mkdir, rename, delete, chmod, symlink. Read/write chunks are at most 256 KiB. write: without overwrite it only creates a new file; with overwrite=true and offset 0 it creates the file or replaces its whole content; later chunks use overwrite=true with their offset.")
     async def files(access: str, action: str, path: str, destination: str | None = None,
               base64: str | None = None, offset: int = 0, count: int = 65536,
               overwrite: bool = False, recursive: bool = False, mode: str | None = None) -> dict:

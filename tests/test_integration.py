@@ -132,3 +132,39 @@ async def test_api_token_and_machine_authorization(tmp_path, activate_otp):
         refused = await client.post("/agent/request_access", headers=agent_headers,
                                     json={"connection":profile["id"],"purpose":purpose,"fileAccess":"None"})
         assert refused.status_code == 403
+
+
+def test_file_write_overwrite_creates_replaces_and_continues(tmp_path):
+    """overwrite=true creates a missing file, replaces a whole file at offset 0, and continues chunks later."""
+    from hilait.files import FileService
+
+    class LocalSFTP:
+        def lstat(self, path):
+            return (tmp_path / path.lstrip("/")).lstat()
+        def open(self, path, mode):
+            return open(tmp_path / path.lstrip("/"), mode)
+        def close(self):
+            pass
+
+    class FakeSession:
+        profile = {"platform": "unix"}
+        class client:
+            open_sftp = staticmethod(LocalSFTP)
+
+    def run(path="/f.txt", **args):
+        args["base64"] = base64.b64encode(args.get("base64", b"")).decode()
+        return FileService._operate_sync(FakeSession(), "write", path, args)
+
+    assert run(base64=b"0123456789", overwrite=True)["created"] is True
+    assert (tmp_path / "f.txt").read_bytes() == b"0123456789"
+    result = run(base64=b"short", overwrite=True)
+    assert result["replaced"] is True and (tmp_path / "f.txt").read_bytes() == b"short"  # no leftover tail
+    run(base64=b"-more", overwrite=True, offset=5)
+    assert (tmp_path / "f.txt").read_bytes() == b"short-more"
+    with pytest.raises(FileExistsError):
+        run(base64=b"x")
+    with pytest.raises(ValueError, match="offset 0"):
+        run("/new.txt", base64=b"x", overwrite=True, offset=3)
+    with pytest.raises(ValueError, match="overwrite to true"):
+        run("/new2.txt", base64=b"x", offset=3)
+    assert run("/plain.txt", base64=b"new")["created"] is True

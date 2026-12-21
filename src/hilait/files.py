@@ -102,14 +102,26 @@ class FileService:
                 if len(data) > MAX_CHUNK:
                     raise ValueError("Write chunk must be at most 256 KiB.")
                 overwrite = bool(args.get("overwrite", False))
+                offset = int(args.get("offset", 0) or 0)
+                if offset < 0:
+                    raise ValueError("Offset must not be negative.")
                 existing = _exists(sftp, path)
-                if overwrite and not existing or not overwrite and existing:
-                    raise FileExistsError("Overwrite requires an existing file; new writes require an unused path.")
-                with sftp.open(path, "r+b" if overwrite else "wb") as stream:
-                    if overwrite:
-                        stream.seek(max(0, int(args.get("offset", 0))))
-                    stream.write(data)
-                return {"written": len(data)}
+                # overwrite=false: create a new file only. overwrite=true at offset 0: create the file or
+                # replace its whole content. overwrite=true at a later offset: continue a chunked write.
+                if not overwrite and existing:
+                    raise FileExistsError("File already exists; set overwrite to replace it.")
+                if offset and not overwrite:
+                    raise ValueError("Writing at an offset continues a file: set overwrite to true.")
+                if offset and not existing:
+                    raise ValueError("Write the first chunk at offset 0 before writing at a later offset.")
+                if offset:
+                    with sftp.open(path, "r+b") as stream:
+                        stream.seek(offset)
+                        stream.write(data)
+                else:
+                    with sftp.open(path, "wb") as stream:
+                        stream.write(data)
+                return {"written": len(data), "replaced": bool(existing and not offset), "created": not existing}
             if action == "mkdir":
                 if _exists(sftp, path):
                     raise FileExistsError(path)

@@ -32,18 +32,36 @@ class ReviewProviderError(ValueError):
         self.fatal = fatal
 
 
+def _provider_detail(response: httpx.Response) -> str:
+    """The provider's own error message (OpenAI, Anthropic and Google all use error.message), shortened."""
+    try:
+        data = response.json()
+    except Exception:
+        return ""
+    if isinstance(data, list) and data:  # Google sometimes wraps the error in a list
+        data = data[0]
+    error = data.get("error") if isinstance(data, dict) else None
+    message = error.get("message") if isinstance(error, dict) else error if isinstance(error, str) else ""
+    message = " ".join(str(message or "").split())
+    return f" The provider said: {message[:300]}" if message else ""
+
+
 def _provider_error(exc: Exception) -> ReviewProviderError:
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
+        detail = _provider_detail(exc.response)
         if status in (401, 403):
             return ReviewProviderError(f"The model provider rejected the API key (HTTP {status}). "
-                                       "Update it in Settings → Activity review.", fatal=True)
+                                       f"Update it in Settings → Activity review.{detail}", fatal=True)
+        if status == 400:  # Google reports an invalid key this way; a malformed request will not fix itself either
+            return ReviewProviderError(f"The model provider refused the request (HTTP 400). "
+                                       f"Check the API key, model and server URL in Settings → Activity review.{detail}", fatal=True)
         if status == 404:
             return ReviewProviderError("The model provider could not find that model or endpoint (HTTP 404). "
-                                       "Check Settings → Activity review.", fatal=True)
+                                       f"Check Settings → Activity review.{detail}", fatal=True)
         if status == 429:
-            return ReviewProviderError("The model provider is rate limiting or out of quota (HTTP 429).", fatal=False)
-        return ReviewProviderError(f"The model provider returned HTTP {status}.", fatal=False)
+            return ReviewProviderError(f"The model provider is rate limiting or out of quota (HTTP 429).{detail}", fatal=False)
+        return ReviewProviderError(f"The model provider returned HTTP {status}.{detail}", fatal=False)
     return ReviewProviderError(f"Could not reach the model provider ({type(exc).__name__}).", fatal=False)
 
 ENDPOINTS = {
@@ -271,10 +289,18 @@ class Reviewer:
         native = provider == "local" and (url.endswith("/api") or ("/v1" not in url and ":11434" in url))
         target = url.removesuffix("/api") + "/api/tags" if native else url + ("/language-models" if provider == "grok" else "/models")
         headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"} if provider == "anthropic" else ({"Authorization": f"Bearer {api_key}"} if api_key else {})
-        async with httpx.AsyncClient(timeout=20) as client:
-            response = await client.get(target, headers=headers)
-            response.raise_for_status()
+        try:
+            async with httpx.AsyncClient(timeout=20) as client:
+                response = await client.get(target, headers=headers)
+                response.raise_for_status()
+        except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+            raise _provider_error(exc) from exc
+        try:
             data = response.json()
+        except ValueError:
+            raise ValueError("The model server did not answer with a model list. Check the server URL.") from None
+        if not isinstance(data, dict):
+            raise ValueError("The model server did not answer with a model list. Check the server URL.")
         return sorted({entry.get("id") or entry.get("name") for entry in data.get("data", data.get("models", [])) if entry.get("id") or entry.get("name")})
 
     def results(self) -> dict:
@@ -431,6 +457,8 @@ class Reviewer:
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(600, connect=20)) as client:
                 async with client.stream("POST", url, json=body, headers=headers) as response:
+                    if response.status_code >= 400:
+                        await response.aread()  # so the provider's error message can be shown
                     response.raise_for_status()
                     async for line in response.aiter_lines():
                         if not line or line.startswith("event:") or line.startswith(":"):

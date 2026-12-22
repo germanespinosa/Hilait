@@ -6,7 +6,7 @@ lives, and the invariants that changes must preserve. The user-facing
 behaviour is documented in [README.md](../README.md); credential handling is
 documented in [CREDENTIAL_SECURITY.md](CREDENTIAL_SECURITY.md).
 
-*Last reviewed for package version **0.1.70** (file write overwrite semantics),
+*Last reviewed for package version **0.1.71** (provider error messages, Gemini),
 2026-12-21.* Update this file
 whenever a change alters the architecture, an API, a stored file, or an
 invariant listed below.
@@ -443,6 +443,8 @@ depending on `sudo_policy` (`runtime.sudo_consents`, in memory).
   endpoint ends in `/api` or is `:11434` without `/v1`), `openai`,
   `anthropic` (`/messages`, `x-api-key`, `anthropic-version: 2023-06-01`),
   `grok` (model list at `/language-models`). Hosted providers must be HTTPS.
+  Any OpenAI-compatible HTTPS service works as `openai` with its server URL
+  (tested shape: Gemini at `generativelanguage.googleapis.com/v1beta/openai`).
   All calls stream; response capped at 1 MiB; evidence capped at 400 KB.
 * **Light** review sends the stated purpose + agent inputs/requests (with a
   short preceding prompt/menu excerpt from `_prompt_context`), scores
@@ -462,7 +464,9 @@ depending on `sudo_policy` (`runtime.sudo_consents`, in memory).
 * Modes: `on_demand` (UI buttons, `/api/review-all`) or `automatic`
   (lifespan loop every 30 s over `Reviewer.pending()`).
 * `server.review_batch()` drives both modes. Provider failures are classified in
-  `review._provider_error`: 401/403/404 are fatal (pause until the settings
+  `review._provider_error` (used by both model listing and reviews; it appends the
+  provider's own `error.message` via `_provider_detail`, and streamed error bodies
+  are read first): 400/401/403/404 are fatal (Google reports a bad key as 400) (pause until the settings
   fingerprint changes; shown as `automatic_status` in `public_settings`), 429,
   5xx and transport errors back off provider-wide (5 min doubling to 6 h), and
   other errors back off only that session (`grant_backoff`). Automatic cycles

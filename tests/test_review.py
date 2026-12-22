@@ -416,3 +416,62 @@ async def test_review_endpoint_notifies_once_for_new_low_score(tmp_path, monkeyp
             assert response.status_code == 200, response.text
     assert len(sent) == 1
     assert "safety 3/10" in sent[0]["message"]
+
+
+GEMINI = "https://generativelanguage.googleapis.com/v1beta/openai"
+GOOGLE_BAD_KEY = [{"error": {"code": 400, "message": "API key not valid. Please pass a valid API key.",
+                             "status": "INVALID_ARGUMENT"}}]
+
+
+_REAL_CLIENT = httpx.AsyncClient
+
+
+def _mock(monkeypatch, handler):
+    monkeypatch.setattr(review_module.httpx, "AsyncClient",
+                        lambda **kwargs: _REAL_CLIENT(transport=httpx.MockTransport(handler), **kwargs))
+
+
+@pytest.mark.asyncio
+async def test_gemini_openai_endpoint_lists_models_and_reviews(tmp_path, monkeypatch):
+    """Google's Gemini API works through the OpenAI provider with its OpenAI-compatible server URL."""
+    store, audit = recorded_session(tmp_path)
+    reviewer = Reviewer(store, audit)
+
+    def handler(request):
+        assert request.headers["authorization"] == "Bearer gemini-key"
+        if request.url.path == "/v1beta/openai/models":
+            return httpx.Response(200, json={"object": "list", "data": [{"id": "models/gemini-flash", "object": "model"}]})
+        assert request.url.path == "/v1beta/openai/chat/completions"
+        return httpx.Response(200, text='data: {"choices": [{"delta": {"content": "OK"}}]}\n\ndata: [DONE]\n\n')
+
+    _mock(monkeypatch, handler)
+    assert await reviewer.models(GEMINI, "gemini-key", "openai") == ["models/gemini-flash"]
+    reviewer.save_settings({"provider": "openai", "endpoint": GEMINI, "model": "models/gemini-flash", "api_key": "gemini-key"})
+    assert await reviewer._call_model(reviewer.settings(), "{}", "Review this.", lambda _: None) == "OK"
+
+
+@pytest.mark.asyncio
+async def test_provider_errors_show_the_providers_message_instead_of_crashing(tmp_path, monkeypatch, activate_otp):
+    """A rejected key used to escape model listing as an unexplained HTTP 500."""
+    store, audit = recorded_session(tmp_path)
+    reviewer = Reviewer(store, audit)
+    _mock(monkeypatch, lambda request: httpx.Response(400, json=GOOGLE_BAD_KEY))
+    with pytest.raises(review_module.ReviewProviderError) as listing:
+        await reviewer.models(GEMINI, "bad-key", "openai")
+    assert "HTTP 400" in str(listing.value) and "API key not valid" in str(listing.value) and listing.value.fatal
+    reviewer.save_settings({"provider": "openai", "endpoint": GEMINI, "model": "gemini-flash", "api_key": "bad-key"})
+    with pytest.raises(review_module.ReviewProviderError) as call:  # streamed request: body must be read first
+        await reviewer._call_model(reviewer.settings(), "{}", "Review this.", lambda _: None)
+    assert "API key not valid" in str(call.value)
+
+    _mock(monkeypatch, lambda request: httpx.Response(200, text="<html>not an API</html>"))
+    with pytest.raises(ValueError, match="model list"):
+        await reviewer.models("https://example.com/v1", "k", "openai")
+
+    app = create_app(tmp_path / "web")
+    headers = {"Authorization": "Bearer " + activate_otp(app.state.runtime)}
+    _mock(monkeypatch, lambda request: httpx.Response(400, json=GOOGLE_BAD_KEY))
+    async with _REAL_CLIENT(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        response = await client.post("/api/review/models", headers=headers,
+                                     json={"provider": "openai", "endpoint": GEMINI, "api_key": "bad-key"})
+    assert response.status_code == 400 and "API key not valid" in response.json()["error"]

@@ -4,7 +4,7 @@
     {
       "version": "0.1.71",
       "date": "2026-12-22",
-      "commit": "",
+      "commit": "80398e7f27d805cbad67f3b8eae77b229a65492b",
       "notes": [
         "Activity review: when the model provider refuses a request (for example a rejected API key), Settings now shows the provider's own error message instead of a generic HTTP 500.",
         "Google's Gemini API works with the OpenAI provider: set the server URL to https://generativelanguage.googleapis.com/v1beta/openai and use a Gemini API key."

@@ -9,7 +9,9 @@ The admin downloads a script from the connection form and runs it on the target 
 It then installs Hilait's public key in that account's ``authorized_keys``. For "sudo with a password"
 Hilait has already generated a random password and saved it as the connection's sudo password; the
 script carries only its SHA-512 crypt hash (``$6$...``), so the plain password is never written into the
-script and an agent cannot run ``sudo`` in its terminal without going through Hilait's approval.
+script and an agent does not know it. That is a safeguard against accidents, not against a hostile agent: one that
+controls the account can replace ``sudo`` there and capture the password when it is next used. For real separation,
+give agents a restricted account without sudo (two-account connections).
 """
 
 from __future__ import annotations
@@ -161,8 +163,8 @@ else
   say ""
   say "Sudo for '$user':"
   say "  1) No sudo"
-  say "  2) Sudo with a password: only Hilait knows it, so every sudo command an agent runs"
-  say "     needs your approval in Hilait (recommended if agents need admin rights)"
+  say "  2) Sudo with a password: only Hilait knows it, so agents ask for your approval"
+  say "     (a hostile agent on this account could still capture it when it is used)"
   say "  3) Passwordless sudo: agents can run ANY command as root without asking you"
   ask "Choose 1, 2 or 3 [$default_sudo]:" "$default_sudo"
   case $REPLY in 1|2|3) sudo_mode=$REPLY ;; *) die "answer 1, 2 or 3." ;; esac

@@ -1,9 +1,10 @@
-"""Self-update support: release list, update requests, session hand-off, updater installation.
+"""Self-update support: release list, update requests, updater installation.
 
 The service never installs software itself (it runs unprivileged). It only
 writes ``<data dir>/update/request.json`` with a version number; the root
 ``hilait-update`` unit installed by ``hilait updater install`` does the rest
-(see ``updater.py``) and reports progress in ``status.json`` next to it.
+(see ``updater.py``) and reports progress in its own root-owned folder, which
+the service can only read. Hilait is locked after the restart, like any other.
 """
 
 from __future__ import annotations
@@ -20,20 +21,18 @@ from pathlib import Path
 import httpx
 
 from . import __version__
-from .updater import COMMIT_PATTERN, UPDATER_VERSION, VERSION_PATTERN, ensure_transfer_access, version_key
+from .updater import COMMIT_PATTERN, STATUS_DIR, UPDATER_VERSION, VERSION_PATTERN, ensure_transfer_access, version_key
 
 REPO = "germanespinosa/Hilait"
 RELEASES_URL = f"https://raw.githubusercontent.com/{REPO}/main/releases.json"
 CACHE_SECONDS = 600
-HANDOFF_FILE = "update-handoff.enc"
-HANDOFF_SECONDS = 15 * 60
 ACTIVE_PHASES = {"queued", "checking", "installing", "restarting", "rolling_back"}
-FIRST_SELF_UPDATING = "0.1.59"
 
 
 class UpdateManager:
-    def __init__(self, store, auth, audit) -> None:
-        self.store, self.auth, self.audit = store, auth, audit
+    def __init__(self, store, audit, status_dir: Path | None = None) -> None:
+        self.store, self.audit = store, audit
+        self.status_dir = Path(status_dir or STATUS_DIR)
         self.dir = Path(store.root) / "update"
         self._cache: tuple[float, list[dict]] | None = None
         self.releases_url = os.environ.get("HILAIT_RELEASES_URL", RELEASES_URL)
@@ -61,13 +60,13 @@ class UpdateManager:
     # -- updater state ------------------------------------------------------
     def updater(self) -> dict | None:
         try:
-            return json.loads((self.dir / "updater.json").read_text(encoding="utf-8"))
+            return json.loads((self.status_dir / "updater.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
 
     def status(self) -> dict:
         try:
-            status = json.loads((self.dir / "status.json").read_text(encoding="utf-8"))
+            status = json.loads((self.status_dir / "status.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             status = {}
         if (self.dir / "request.json").exists() and status.get("phase") not in ACTIVE_PHASES:
@@ -98,7 +97,6 @@ class UpdateManager:
     async def request(self, version: str) -> dict:
         await self.validate(version)
         request_id = secrets.token_hex(16)
-        self.save_handoff()
         self.dir.mkdir(mode=0o700, exist_ok=True)
         # Written in place (no rename): the path unit fires when the file is closed after writing.
         path = self.dir / "request.json"
@@ -107,31 +105,6 @@ class UpdateManager:
             json.dump({"id": request_id, "version": version, "requested": time.time()}, handle)
         self.audit.write("hilait_update_requested", {}, {"from": __version__, "to": version, "request": request_id})
         return {"id": request_id, "version": version, "phase": "queued"}
-
-    # -- session hand-off across the restart ---------------------------------
-    def save_handoff(self) -> None:
-        with self.auth.lock:
-            sessions = {k: v for k, v in self.auth.sessions.items() if v > time.time()}
-        self.store.write_secure(HANDOFF_FILE, {"created": time.time(), "sessions": sessions})
-
-    def load_handoff(self) -> int:
-        """Restore admin sessions saved just before an update restart. One use, 15 minutes."""
-        path = Path(self.store.root) / HANDOFF_FILE
-        if not path.exists():
-            return 0
-        try:
-            data = self.store.read_secure(HANDOFF_FILE, {})
-        except Exception:
-            data = {}
-        path.unlink(missing_ok=True)
-        if not isinstance(data, dict) or time.time() - float(data.get("created", 0)) > HANDOFF_SECONDS:
-            return 0
-        now = time.time()
-        restored = {k: float(v) for k, v in dict(data.get("sessions", {})).items()
-                    if re.fullmatch(r"[0-9a-f]{64}", str(k)) and float(v) > now}
-        with self.auth.lock:
-            self.auth.sessions.update(restored)
-        return len(restored)
 
 
 # -- one-time privileged setup (hilait updater install) ------------------------
@@ -162,7 +135,7 @@ def detect(unit: str) -> dict:
 def install_updater(*, unit: str, python: str, user: str, data_dir: str, health_url: str,
                     transfer_dir: str | None = None,
                     unit_dir: Path = UNIT_DIR, lib_dir: Path = LIB_DIR, config_path: Path = CONFIG_PATH,
-                    systemctl: bool = True) -> tuple[list[str], bool]:
+                    status_dir: Path = STATUS_DIR, systemctl: bool = True) -> tuple[list[str], bool]:
     """Install the root updater; returns the files written and whether Hilait needs a restart."""
     import pwd  # POSIX only; the updater is a systemd feature
     account = pwd.getpwnam(user)
@@ -173,7 +146,7 @@ def install_updater(*, unit: str, python: str, user: str, data_dir: str, health_
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config = {"python": python, "unit": unit, "repo": REPO, "data_dir": data_dir, "health_url": health_url,
               "owner_uid": account.pw_uid, "owner_gid": account.pw_gid,
-              "transfer_dir": transfer_dir or f"{data_dir}-transfers"}
+              "transfer_dir": transfer_dir or f"{data_dir}-transfers", "status_dir": str(status_dir)}
     config_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     config_path.chmod(0o644)
     update_dir = Path(data_dir) / "update"
@@ -186,12 +159,14 @@ def install_updater(*, unit: str, python: str, user: str, data_dir: str, health_
         f"[Service]\nType=oneshot\nExecStart=/usr/bin/python3 -I {script} --config {config_path}\n"
         "TimeoutStartSec=1800\nPrivateTmp=yes\nNoNewPrivileges=yes\n", encoding="utf-8")
     update_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chown(update_dir, account.pw_uid, account.pw_gid)
-    marker = update_dir / "updater.json"
+    if update_dir.is_symlink():
+        raise PermissionError(f"{update_dir} must not be a symbolic link.")
+    os.chown(update_dir, account.pw_uid, account.pw_gid, follow_symlinks=False)
+    status_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    marker = status_dir / "updater.json"
     marker.write_text(json.dumps({"updater_version": UPDATER_VERSION, "unit": unit, "installed": time.time()}),
                       encoding="utf-8")
-    os.chown(marker, account.pw_uid, account.pw_gid)
-    marker.chmod(0o600)
+    marker.chmod(0o644)
     written = [str(script), str(config_path), str(unit_dir / "hilait-update.path"), str(unit_dir / "hilait-update.service")]
     restart = ensure_transfer_access(config, run=subprocess.run if systemctl else (lambda *a, **k: None), unit_dir=unit_dir)
     written.append(str(unit_dir / f"{unit}.d" / "hilait-transfers.conf"))
@@ -202,12 +177,12 @@ def install_updater(*, unit: str, python: str, user: str, data_dir: str, health_
 
 
 def uninstall_updater(data_dir: str, unit_dir: Path = UNIT_DIR, lib_dir: Path = LIB_DIR,
-                      config_path: Path = CONFIG_PATH, systemctl: bool = True) -> None:
+                      config_path: Path = CONFIG_PATH, status_dir: Path = STATUS_DIR, systemctl: bool = True) -> None:
     if systemctl:
         subprocess.run(["systemctl", "disable", "--now", "hilait-update.path"], check=False)
-    for path in (unit_dir / "hilait-update.path", unit_dir / "hilait-update.service", config_path,
-                 Path(data_dir) / "update" / "updater.json"):
+    for path in (unit_dir / "hilait-update.path", unit_dir / "hilait-update.service", config_path):
         path.unlink(missing_ok=True)
     shutil.rmtree(lib_dir, ignore_errors=True)
+    shutil.rmtree(status_dir, ignore_errors=True)
     if systemctl:
         subprocess.run(["systemctl", "daemon-reload"], check=False)

@@ -24,6 +24,17 @@ async def shell(process):
     if process.command:
         # Emulate sudo's isolated stdin contract; never execute a system command.
         args = shlex.split(process.command)
+        if args[:5] == ['/usr/bin/sudo', '-k', '-n', '/bin/sh', '-lc'] and len(args) == 6:
+            mark, _, command = args[5].partition('\n')
+            if 'passwordless' not in command:
+                process.stderr.write('sudo: a password is required\n')
+                process.exit(1)
+                return
+            # A NOPASSWD rule: sudo reads nothing, so the command gets whatever Hilait sent.
+            received = await process.stdin.read()
+            process.stdout.write(mark.removeprefix('printf %s ') + 'input: ' + repr(received) + '\n')
+            process.exit(0)
+            return
         if args[:7] != ['/usr/bin/sudo', '-k', '-S', '-p', '', '/bin/sh', '-lc'] or len(args) != 8:
             process.stderr.write('Invalid managed sudo invocation\n')
             process.exit(2)

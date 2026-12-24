@@ -25,13 +25,13 @@ def _free_port() -> int:
 
 
 @pytest.fixture
-async def hosted(tmp_path, activate_otp):
+async def hosted(tmp_path, unlock):
     process = await asyncio.create_subprocess_exec(sys.executable, str(Path(__file__).parent / "ssh_fixture.py"),
                                                     str(tmp_path / "remote"), stdout=asyncio.subprocess.PIPE)
     ssh_port = int((await asyncio.wait_for(process.stdout.readline(), 15)).decode())
     app = create_app(tmp_path / "data")
     runtime = app.state.runtime
-    activate_otp(runtime)
+    unlock(runtime)
     profile = {"id": "m1", "name": "Loopback", "host": "127.0.0.1", "port": ssh_port, "username": "harbor-test",
                "secret": runtime.store.encrypt("loopback-fixture-only"), "platform": "unix",
                "allowed_agent_ids": None}

@@ -25,7 +25,7 @@ class NtfyNotifier:
         self.store, self.audit = store, audit
 
     def settings(self) -> dict:
-        return self.store.read_secure("ntfy.json", {})
+        return self.store.read_secure("ntfy.enc", {})
 
     def public_settings(self) -> dict:
         saved = self.settings()
@@ -47,10 +47,11 @@ class NtfyNotifier:
             raise ValueError("Topic must use 1–128 letters, numbers, hyphens, or underscores.")
         if enabled and not (server_url and hilait_url and topic):
             raise ValueError("Set the ntfy server, topic, and phone-accessible Hilait URL before enabling notifications.")
-        token = "" if payload.get("clear_token") is True else str(payload.get("token") or current.get("token") or "").strip()
+        saved_token = current.get("token") if server_url == current.get("server_url") else ""  # never send it elsewhere
+        token = "" if payload.get("clear_token") is True else str(payload.get("token") or saved_token or "").strip()
         if len(token) > 1000:
             raise ValueError("ntfy token is too long.")
-        self.store.write_secure("ntfy.json", {"enabled": enabled, "server_url": server_url,
+        self.store.write_secure("ntfy.enc", {"enabled": enabled, "server_url": server_url,
                                               "topic": topic, "hilait_url": hilait_url, "token": token})
         self.audit.write("notification_settings_changed", {}, {"enabled": enabled, "server_url": server_url,
                                                                  "topic": topic, "hilait_url": hilait_url})

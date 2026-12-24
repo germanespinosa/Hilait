@@ -10,10 +10,10 @@ from hilait.server import create_app
 
 
 @pytest.mark.asyncio
-async def test_ntfy_settings_delivery_and_protected_decision(tmp_path, monkeypatch, activate_otp):
+async def test_ntfy_settings_delivery_and_protected_decision(tmp_path, monkeypatch, unlock):
     app = create_app(tmp_path)
     runtime = app.state.runtime
-    admin = {"Authorization": "Bearer " + activate_otp(runtime)}
+    admin = {"Authorization": "Bearer " + unlock(runtime)}
     sent = []
     request_sent = asyncio.Event()
 
@@ -38,7 +38,7 @@ async def test_ntfy_settings_delivery_and_protected_decision(tmp_path, monkeypat
         assert saved.status_code == 200, saved.text
         assert saved.json()["has_token"] is True
         assert "ntfy-secret-token" not in saved.text
-        assert "ntfy-secret-token" not in (tmp_path / "ntfy.json").read_text()
+        assert "ntfy-secret-token" not in (tmp_path / "data" / "ntfy.enc").read_text()
         assert (await client.post("/api/notifications/ntfy/test", headers=admin)).json() == {"sent": True}
         purpose = "Inspect the selected machine, verify service health, and report findings without modifying its files or settings."
         grant = await runtime.agents.request(agent, "machine-1", purpose, "Remote")
@@ -62,10 +62,10 @@ async def test_ntfy_settings_delivery_and_protected_decision(tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_expired_request_cannot_be_approved_or_denied(tmp_path, activate_otp):
+async def test_expired_request_cannot_be_approved_or_denied(tmp_path, unlock):
     app = create_app(tmp_path)
     runtime = app.state.runtime
-    admin = {"Authorization": "Bearer " + activate_otp(runtime)}
+    admin = {"Authorization": "Bearer " + unlock(runtime)}
     runtime.store.save_profiles([{"id": "machine-1", "name": "Machine", "host": "localhost", "port": 22,
                                   "username": "user", "allowed_agent_ids": None}])
     agent, _ = runtime.store.create_agent("Agent")
@@ -78,10 +78,10 @@ async def test_expired_request_cannot_be_approved_or_denied(tmp_path, activate_o
 
 
 @pytest.mark.asyncio
-async def test_agent_token_request_sends_notification_without_claim(tmp_path, monkeypatch, activate_otp):
+async def test_agent_token_request_sends_notification_without_claim(tmp_path, monkeypatch, unlock):
     app = create_app(tmp_path)
     runtime = app.state.runtime
-    activate_otp(runtime)
+    unlock(runtime)
     runtime.ntfy.save({"enabled": True, "server_url": "https://ntfy.example", "topic": "hilait-private",
                        "hilait_url": "https://hilait.example"})
     sent, delivered = [], asyncio.Event()

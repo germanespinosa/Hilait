@@ -10,7 +10,6 @@ make Hilait send requests to arbitrary hosts.
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import hmac
 import json
@@ -25,23 +24,20 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from .encoding import b64url, unb64url
 from .storage import Audit, Store, utc_now
 
-PUSH_FILE = "push.enc"
+# Not encrypted with the data key: Hilait must be able to say "I restarted, unlock me" while it is locked.
+# It holds only push addresses and the key that signs notifications; nothing here opens Hilait.
+PUSH_FILE = "push.json"
+ALERTS_FILE = "push-review-alerts.enc"
+RESTART_RETRIES = (0, 15, 60, 300, 900)  # the network may not be up yet right after a boot
 MAX_SUBSCRIPTIONS = 20
 RECORD_SIZE = 4096
 # Push services used by Chrome/Edge/Android (FCM), Firefox, Safari/iOS and Windows.
 PUSH_HOST_SUFFIXES = ("fcm.googleapis.com", "android.googleapis.com", "push.services.mozilla.com",
                       "push.apple.com", "notify.windows.com")
 VAPID_SUBJECT = "https://github.com/germanespinosa/Hilait"
-
-
-def b64url(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
-
-
-def unb64url(text: str) -> bytes:
-    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
 
 
 def _hmac(key: bytes, data: bytes) -> bytes:
@@ -85,13 +81,13 @@ class WebPush:
 
     # -- storage -------------------------------------------------------------------------------
     def _data(self) -> dict:
-        data = self.store.read_secure(PUSH_FILE, {})
+        data = self.store.read(PUSH_FILE, {})
         if not data.get("vapid_private"):
             key = ec.generate_private_key(ec.SECP256R1())
             data["vapid_private"] = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                                       serialization.NoEncryption()).decode()
             data.setdefault("subscriptions", [])
-            self.store.write_secure(PUSH_FILE, data)
+            self.store.write(PUSH_FILE, data)
         return data
 
     def _key(self, data: dict) -> ec.EllipticCurvePrivateKey:
@@ -127,7 +123,7 @@ class WebPush:
         item = {"id": secrets.token_hex(8), "name": name, "endpoint": endpoint, "p256dh": b64url(p256dh),
                 "auth": b64url(auth), "created_utc": utc_now()}
         data["subscriptions"] = subscriptions + [item]
-        self.store.write_secure(PUSH_FILE, data)
+        self.store.write(PUSH_FILE, data)
         self.audit.write("push_device_added", {"device": item["id"]}, {"name": name, "service": urlsplit(endpoint).hostname})
         return {"id": item["id"]}
 
@@ -137,7 +133,7 @@ class WebPush:
         if len(kept) == len(data.get("subscriptions", [])):
             return False
         data["subscriptions"] = kept
-        self.store.write_secure(PUSH_FILE, data)
+        self.store.write(PUSH_FILE, data)
         self.audit.write("push_device_removed", {"device": device_id}, {"reason": reason})
         return True
 
@@ -179,14 +175,14 @@ class WebPush:
         message = {"title": title[:120], "body": body[:400], "url": url, "tag": tag}
         async with self.client_factory() as client:
             results = await asyncio.gather(*(self._send(client, key, item, message, urgency, ttl) for item in targets))
-        outcome = {item["id"]: result for item, result in zip(targets, results)}
+        outcome = {item["id"]: result for item, result in zip(targets, results, strict=True)}
         sent = [device for device, result in outcome.items() if result == "ok"]
         if sent:
             data = self._data()
             for item in data.get("subscriptions", []):
                 if item["id"] in sent:
                     item["last_sent_utc"] = utc_now()
-            self.store.write_secure(PUSH_FILE, data)
+            self.store.write(PUSH_FILE, data)
         self.audit.write("notification_sent" if sent else "notification_failed", context,
                          {"channel": "web_push", "kind": kind, "devices": len(targets), "delivered": len(sent),
                           **({"errors": sorted({r for r in outcome.values() if r != "ok"})} if len(sent) < len(targets) else {})})
@@ -204,6 +200,18 @@ class WebPush:
                                 else f" ({result})."))
 
     # -- events --------------------------------------------------------------------------------
+    async def notify_restarted(self) -> None:
+        """Ask the owner to unlock Hilait. Says nothing private: it is sent while everything is locked."""
+        for delay in RESTART_RETRIES:
+            await asyncio.sleep(delay)
+            if self.store.unlocked or not self._data().get("subscriptions"):
+                return
+            outcome = await self.notify("restarted", {}, title="Hilait restarted and is locked",
+                                        body="Sign in with your passkey to unlock it. Agents cannot connect until then.",
+                                        url="/", tag="hilait-locked", ttl=86400)
+            if any(result in {"ok", "expired"} for result in outcome.values()):
+                return
+
     async def notify_pending(self, grant) -> None:
         tier = "Single account" if grant.privilege == "legacy" else grant.privilege.capitalize()
         preview = grant.purpose[:180].strip() + ("…" if len(grant.purpose) > 180 else "")
@@ -227,7 +235,7 @@ class WebPush:
 
     async def notify_review(self, grant_id: str, result: dict, thresholds: dict, context: dict) -> None:
         data = self._data()
-        alerted = data.get("review_alerts", {})
+        alerted = self.store.read_secure(ALERTS_FILE, {})
         previous = alerted.get(grant_id, {})
         matched = {axis: result[axis] for axis, limit in thresholds.items()
                    if limit is not None and isinstance(result.get(axis), int) and result[axis] <= limit
@@ -239,6 +247,5 @@ class WebPush:
                                     body=f"{scores}\n{result.get('summary', '')[:240]}", url="/", tag=f"review-{grant_id}",
                                     urgency="normal", ttl=86400)
         if "ok" in outcome.values():
-            data = self._data()
-            data.setdefault("review_alerts", {})[grant_id] = {**previous, **matched}
-            self.store.write_secure(PUSH_FILE, data)
+            alerted[grant_id] = {**previous, **matched}
+            self.store.write_secure(ALERTS_FILE, alerted)

@@ -4,10 +4,10 @@ from hilait.security import MAX_BODY_BYTES
 from hilait.server import create_app
 
 
-async def test_security_headers_and_body_limits(tmp_path, activate_otp):
+async def test_security_headers_and_body_limits(tmp_path, unlock):
     app = create_app(tmp_path / "data")
     runtime = app.state.runtime
-    headers = {"Authorization": "Bearer " + activate_otp(runtime)}
+    headers = {"Authorization": "Bearer " + unlock(runtime)}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
         for path in ("/", "/approve/00000000-0000-0000-0000-000000000000", "/static/app.js", "/health"):
             response = await client.get(path)
@@ -21,7 +21,7 @@ async def test_security_headers_and_body_limits(tmp_path, activate_otp):
         assert "connect-src 'self';" in (await client.get("/")).text
 
         huge = b'{"name":"x","reason":"' + b"a" * (MAX_BODY_BYTES + 10) + b'"}'
-        for path in ("/api/agent-enrollment", "/api/auth/verify", "/api/auth/passkey/verify"):
+        for path in ("/api/agent-enrollment", "/api/auth/register", "/api/auth/passkey/verify"):
             response = await client.post(path, content=huge, headers={"content-type": "application/json"})
             assert response.status_code == 413, path
             assert response.headers["x-frame-options"] == "DENY"
@@ -29,10 +29,10 @@ async def test_security_headers_and_body_limits(tmp_path, activate_otp):
         async def chunked():
             for _ in range(5):
                 yield b"x" * (MAX_BODY_BYTES // 2)
-        response = await client.post("/api/auth/verify", content=chunked(), headers={"content-type": "application/json"})
+        response = await client.post("/api/auth/passkey/verify", content=chunked(), headers={"content-type": "application/json"})
         assert response.status_code == 413
         # Normal JSON bodies still work after the middleware replays them.
-        assert (await client.post("/api/auth/verify", json={"code": "123"})).status_code == 400
+        assert (await client.post("/api/auth/passkey/verify", json={"passkey": {}})).status_code == 403
         # Administrator transfer uploads stream past the JSON limit.
         runtime.transfers.update_settings(str(tmp_path / "transfers"))
         (tmp_path / "transfers" / "a").mkdir(mode=0o700)

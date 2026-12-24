@@ -1,10 +1,14 @@
-"""Small, atomic local stores. Secrets and audit contents are encrypted at rest."""
+"""Small, atomic local stores. Secrets and audit contents are encrypted at rest.
+
+Private data is encrypted with data keys that exist only in memory. They are released by a passkey
+(see ``vault.py``), so after every start the store is *locked*: anything private raises ``LockedError``
+until someone signs in. Ordinary settings (folders, retention, review thresholds) stay readable.
+"""
 
 from __future__ import annotations
 
 import base64
 import hashlib
-import hmac
 import json
 import os
 import secrets
@@ -15,18 +19,28 @@ import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from platformdirs import user_data_path
+
+
+class LockedError(PermissionError):
+    """Private data was needed before a passkey unlocked it (HTTP 423)."""
+
+    def __init__(self, message: str = "Hilait is locked. Its owner must sign in with a passkey to unlock it.") -> None:
+        super().__init__(message)
 
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-CONNECTION_FILES = {"connections.json", "known-hosts.json", "authorizations.json"}
-
+# Always encrypted, whichever accessor is used: they map the owner's network.
+PRIVATE_FILES = {"connections.json", "known-hosts.json", "authorizations.json"}
+# Fields of a saved connection that are additionally encrypted on their own and never leave the server.
+SECRET_FIELDS = ("secret", "sudo_secret", "elevated_secret", "elevated_sudo_secret",
+                 "private_key_data", "elevated_private_key_data")
 
 def _private_file(path: Path) -> None:
     """Reject redirected or shared secret files before reading them."""
@@ -56,7 +70,7 @@ def _sync_directory(path: Path) -> None:
             os.close(fd)
 
 
-def _atomic_bytes(path: Path, value: bytes) -> None:
+def _atomic_bytes(path: Path, value: bytes, *, sync: bool = True) -> None:
     if path.is_symlink():
         raise PermissionError(f"Hilait secret must not be a symlink: {path}")
     fd, temporary = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
@@ -64,7 +78,8 @@ def _atomic_bytes(path: Path, value: bytes) -> None:
         with os.fdopen(fd, "wb") as stream:
             stream.write(value)
             stream.flush()
-            os.fsync(stream.fileno())
+            if sync:
+                os.fsync(stream.fileno())
         os.replace(temporary, path)
         if os.name != "nt":
             path.chmod(0o600)
@@ -97,36 +112,26 @@ class Store:
         self.root = Path(root or configured_root or user_data_path("Hilait", "Hilait"))
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         _private_directory(self.root)
+        self.files = self.root / "data"
+        self.files.mkdir(exist_ok=True, mode=0o700)
+        _private_directory(self.files)
         self.lock = threading.RLock()
-        credential_directory = os.environ.get("CREDENTIALS_DIRECTORY")
-        external_key = os.environ.get("HILAIT_MASTER_KEY_FILE")
-        if not external_key and credential_directory:
-            external_key = str(Path(credential_directory) / "master.key")
-        if external_key and not Path(external_key).is_absolute():
-            raise ValueError("The external Hilait master-key path must be absolute.")
-        key_path = Path(external_key) if external_key else self.root / "master.key"
-        if external_key and (self.root / "master.key").exists():
-            raise PermissionError("Remove the old data-directory master.key after securely moving it to the credential source.")
-        if not external_key and not key_path.exists():
-            fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(Fernet.generate_key())
-        _private_file(key_path)
-        self.master_key = key_path.read_bytes()
-        self.cipher = Fernet(self.master_key)
-        self.token_path = self.root / "admin.token"
-        if not self.token_path.exists():
-            _atomic_bytes(self.token_path, self.cipher.encrypt(secrets.token_urlsafe(40).encode("ascii")))
-        else:
-            _private_file(self.token_path)
-            stored = self.token_path.read_bytes().strip()
-            if not stored.startswith(b"gAAAA"):
-                _atomic_bytes(self.token_path, self.cipher.encrypt(stored))
+        self._cipher: MultiFernet | None = None
+
+    # -- data keys (memory only) ----------------------------------------------
+    @property
+    def unlocked(self) -> bool:
+        return self._cipher is not None
+
+    def use_keys(self, keys: list[str] | None) -> None:
+        """Hold the data keys: the first encrypts, all of them decrypt. None locks the store."""
+        self._cipher = MultiFernet([Fernet(key) for key in keys]) if keys else None
 
     @property
-    def admin_token(self) -> str:
-        _private_file(self.token_path)
-        return self.cipher.decrypt(self.token_path.read_bytes()).decode("ascii")
+    def cipher(self) -> MultiFernet:
+        if self._cipher is None:
+            raise LockedError()
+        return self._cipher
 
     def encrypt(self, text: str) -> str:
         return self.cipher.encrypt(text.encode()).decode("ascii")
@@ -134,115 +139,51 @@ class Store:
     def decrypt(self, value: str | None) -> str:
         return self.cipher.decrypt(value.encode()).decode() if value else ""
 
-    def tls_password(self) -> str:
-        """Domain-separated password for the LAN TLS private key."""
-        raw = base64.urlsafe_b64decode(self.master_key)
-        return base64.urlsafe_b64encode(hmac.new(raw, b"Hilait LAN TLS private key v1", hashlib.sha256).digest()).decode("ascii")
+    # -- files ------------------------------------------------------------------
+    def path(self, name: str) -> Path:
+        return self.files / name
+
+    def _checked(self, name: str) -> Path:
+        path = self.path(name)
+        if path.exists() or path.is_symlink():
+            _private_file(path)
+        return path
 
     def read(self, name: str, default: Any) -> Any:
+        if name in PRIVATE_FILES:
+            return self.read_secure(name, default)
         with self.lock:
-            path = self.root / name
-            if path.exists() or path.is_symlink():
-                _private_file(path)
-            if name in CONNECTION_FILES:
-                seed = self.read_secure("admin-otp.json", {}).get("seed")
-                if not seed or not path.exists():
-                    return default
-                data = path.read_bytes()
-                if data.lstrip().startswith((b"[", b"{")):
-                    value = json.loads(data)
-                    self.write(name, value)
-                    return value
-                try:
-                    return json.loads(self._connection_cipher(seed).decrypt(data))
-                except InvalidToken as exc:
-                    raise ValueError("Saved connection data cannot be opened with the current authenticator key.") from exc
+            path = self._checked(name)
             return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
 
     def write(self, name: str, value: Any) -> None:
+        if name in PRIVATE_FILES:
+            self.write_secure(name, value)
+            return
         with self.lock:
-            path = self.root / name
-            if path.exists() or path.is_symlink():
-                _private_file(path)
-            if name in CONNECTION_FILES:
-                seed = self.read_secure("admin-otp.json", {}).get("seed")
-                if not seed:
-                    raise PermissionError("Set up an authenticator before saving connections.")
-                data = self._connection_cipher(seed).encrypt(json.dumps(value, ensure_ascii=False).encode())
-                self._write_connection_bytes(name, data)
-                return
-            atomic_json(path, value)
+            atomic_json(self._checked(name), value)
 
     def read_secure(self, name: str, default: Any) -> Any:
         with self.lock:
-            path = self.root / name
-            if path.exists() or path.is_symlink():
-                _private_file(path)
-            return json.loads(self.cipher.decrypt(path.read_bytes())) if path.exists() else default
+            cipher = self.cipher  # refuse while locked even when the file does not exist
+            path = self._checked(name)
+            if not path.exists():
+                return default
+            try:
+                return json.loads(cipher.decrypt(path.read_bytes()))
+            except InvalidToken as exc:
+                raise ValueError(f"Saved data in {name} is damaged or was encrypted with another key.") from exc
 
     def write_secure(self, name: str, value: Any) -> None:
         with self.lock:
-            path = self.root / name
-            if path.exists() or path.is_symlink():
-                _private_file(path)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd, temporary = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
-            try:
-                with os.fdopen(fd, "wb") as stream:
-                    stream.write(self.cipher.encrypt(json.dumps(value, ensure_ascii=False).encode()))
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(temporary, path)
-                if os.name != "nt":
-                    path.chmod(0o600)
-            finally:
-                if os.path.exists(temporary):
-                    os.unlink(temporary)
+            data = self.cipher.encrypt(json.dumps(value, ensure_ascii=False).encode())
+            _atomic_bytes(self._checked(name), data)
 
     def profiles(self) -> list[dict]:
         return self.read("connections.json", [])
 
     def save_profiles(self, profiles: list[dict]) -> None:
         self.write("connections.json", profiles)
-
-    @staticmethod
-    def _connection_cipher(seed: str) -> Fernet:
-        raw = base64.b32decode(seed.upper() + "=" * (-len(seed) % 8))
-        key = hashlib.sha256(b"Hilait connection records v1\0" + raw).digest()
-        return Fernet(base64.urlsafe_b64encode(key))
-
-    def _write_connection_bytes(self, name: str, data: bytes) -> None:
-        path = self.root / name
-        if path.exists() or path.is_symlink():
-            _private_file(path)
-        fd, temporary = tempfile.mkstemp(prefix=name + ".", dir=self.root)
-        try:
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(data)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, path)
-            if os.name != "nt":
-                path.chmod(0o600)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
-
-    def replace_connection_key(self, new_seed: str, *, first_setup: bool) -> None:
-        """Migrate legacy connections on first setup; discard them on key replacement."""
-        with self.lock:
-            defaults = {"connections.json": [], "known-hosts.json": {}, "authorizations.json": []}
-            cipher = self._connection_cipher(new_seed)
-            for name, default in defaults.items():
-                path = self.root / name
-                existing = path.read_bytes() if path.exists() else b""
-                legacy = json.loads(existing) if first_setup and existing.lstrip().startswith((b"[", b"{")) else default
-                self._write_connection_bytes(name, cipher.encrypt(json.dumps(legacy, ensure_ascii=False).encode()))
-
-    def discard_connections(self) -> None:
-        with self.lock:
-            for name in CONNECTION_FILES:
-                (self.root / name).unlink(missing_ok=True)
 
     def public_profile(self, profile: dict, *, agent: bool = False) -> dict:
         if agent:
@@ -251,9 +192,8 @@ class Store:
                 "platform": profile.get("platform", "unix"),
                 "capabilities": ["terminal", "files"] + ([] if profile.get("platform") == "windows" else ["sudo", "chmod", "symlink"]),
             }
-        return {**{k: v for k, v in profile.items() if k not in {"secret", "sudo_secret", "elevated_secret", "elevated_sudo_secret",
-                                                                 "private_key_data", "elevated_private_key_data",
-                                                                 "setup_password_hash", "elevated_setup_password_hash"}},
+        hidden = {*SECRET_FIELDS, "setup_password_hash", "elevated_setup_password_hash"}
+        return {**{k: v for k, v in profile.items() if k not in hidden},
                 "has_saved_secret": bool(profile.get("secret")),
                 "has_uploaded_key": bool(profile.get("private_key_data")),
                 "has_uploaded_elevated_key": bool(profile.get("elevated_private_key_data")),
@@ -308,41 +248,76 @@ def _missing(what: str) -> Any:
 
 
 class Audit:
-    """Encrypted append-only records with a checked hash chain."""
+    """Encrypted append-only records with a checked hash chain.
+
+    Every record names the SHA-256 of the record before it, and an encrypted head file names the newest
+    one. Deleting a session replaces each of its records with a small encrypted marker that keeps the
+    chain verifiable, so deletions stay visible. Damaged or missing records are reported, never fatal.
+
+    While Hilait is locked nothing can be encrypted: records are held in memory and written on unlock.
+    """
+
+    HELD_LIMIT = 500
 
     def __init__(self, store: Store) -> None:
         self.store = store
-        self.legacy_path = store.root / "activity.audit"
         saved = store.read("activity-settings.json", {})
-        self.path = self._directory(saved.get("directory", str(store.root / "activity-records")))
+        self.path = self._directory(saved.get("directory", str(store.files / "activity-records")))
         self.retention_days = self._retention(saved.get("retention_days"))
-        self.index_path = store.root / "activity-records.current"
         self.lock = threading.RLock()
         self.path.mkdir(mode=0o700, exist_ok=True)
         _private_directory(self.path)
-        if self.index_path.exists() or self.index_path.is_symlink():
-            _private_file(self.index_path)
-            self.generation = self.index_path.read_text(encoding="ascii").strip()
-            if not self.generation.isascii() or len(self.generation) != 32 or any(c not in "0123456789abcdef" for c in self.generation):
-                raise ValueError("Audit record index is damaged.")
-            _private_directory(self.path / self.generation)
-        else:
-            self.generation = self._new_generation()
-            if self.legacy_path.exists() or self.legacy_path.is_symlink():
-                _private_file(self.legacy_path)
-                self._migrate_legacy()
-            else:
-                self._activate(self.generation)
-        records = self.records()
-        self.sequence = len(records)
-        self.previous = records[-1]["_hash"] if records else ""
-        self._index_records(records)
-        # A crash after activating the new layout can leave the verified old file.
-        if self.legacy_path.exists() or self.legacy_path.is_symlink():
-            _private_file(self.legacy_path)
-            if self._legacy_matches(records):
-                self.legacy_path.unlink()
-        self._clean_orphan_generations()
+        self.ready = False
+        self.problems: list[str] = []
+        self._held: list[tuple[str, str, dict, Any]] = []
+        self._held_lock = threading.Lock()  # so events do not wait for a long log to load
+        self._held_dropped = 0
+        self._reset_index()
+        if store.unlocked:
+            self.open()
+
+    def _reset_index(self) -> None:
+        self.sequence, self.previous = 0, ""
+        self._hashes: list[str | None] = []
+        self._grants: dict[str, list[int]] = {}
+        self._summaries: dict[str, dict] = {}
+        self._grant_last: dict[str, datetime] = {}
+        self._global: list[tuple[datetime, int]] = []
+
+    def open(self) -> None:
+        """Verify and index the stored records, then write what was held while locked."""
+        with self.lock:
+            if self.ready:
+                return
+            self._reset_index()
+            head = self.store.read_secure("activity-head", {})
+            found: list[str] = []
+            for sequence, record, digest, problem in self._scan():
+                if problem:
+                    found.append(f"record {sequence}: {problem}")
+                self._hashes.append(digest)
+                if record and not record.get("deleted"):
+                    self._index_record(record)
+            self.sequence = len(self._hashes)
+            expected = int(head.get("sequence", 0))
+            if expected > self.sequence:
+                found.append(f"records {self.sequence + 1}-{expected}: missing from the end of the log")
+                self._hashes.extend([None] * (expected - self.sequence))
+                self._hashes[-1] = head.get("hash")
+                self.sequence = expected
+            self.previous = (self._hashes[-1] or "") if self._hashes else ""
+            self.problems = found[:50]
+            with self._held_lock:
+                held, self._held = self._held, []
+                self.ready = True
+            if found and found[:50] != head.get("problems", []):
+                self.write("activity_log_damaged", {}, {"problems": found[:50], "count": len(found)})
+            for utc, kind, context, data in held:
+                self._append(utc, kind, context, data)
+            if self._held_dropped:
+                self.write("activity_not_recorded", {}, {"reason": "Too many events while Hilait was locked.",
+                                                         "count": self._held_dropped})
+                self._held_dropped = 0
 
     def _directory(self, value: str) -> Path:
         if not isinstance(value, str) or not value.strip() or not Path(value).is_absolute():
@@ -350,9 +325,9 @@ class Audit:
         if Path(value).is_symlink():
             raise PermissionError("The activity storage folder cannot be a symlink.")
         path = Path(value).resolve()
-        root = self.store.root.resolve()
-        if path == root or path in root.parents:
-            raise ValueError("Choose a dedicated activity folder, not the Hilait data directory or its parent.")
+        for root in (self.store.root.resolve(), self.store.files.resolve()):
+            if path == root or path in root.parents:
+                raise ValueError("Choose a dedicated activity folder, not the Hilait data directory or its parent.")
         return path
 
     @staticmethod
@@ -363,6 +338,11 @@ class Audit:
 
     def settings(self) -> dict:
         return {"directory": str(self.path), "retention_days": self.retention_days}
+
+    @staticmethod
+    def _fingerprints(folder: Path) -> dict[str, str]:
+        return {path.relative_to(folder).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in folder.rglob("*") if path.is_file()}
 
     def update_settings(self, directory: str, retention_days: int | None) -> dict:
         target = self._directory(directory)
@@ -382,11 +362,8 @@ class Audit:
                 moved = False
                 try:
                     shutil.copytree(old, stage)
-                    self.path = stage
-                    try:
-                        self._read_generation(self.generation)
-                    finally:
-                        self.path = old
+                    if self._fingerprints(old) != self._fingerprints(stage):
+                        raise ValueError("Copied activity failed verification.")
                     if target.exists():
                         target.rmdir()
                     os.replace(stage, target)
@@ -402,9 +379,7 @@ class Audit:
                 self.path = target
                 self.retention_days = retention_days
                 try:
-                    _private_directory(old / self.generation)
-                    shutil.rmtree(old / self.generation)
-                    old.rmdir()
+                    shutil.rmtree(old)
                 except OSError:
                     old_directory_retained = str(old)
             elif retention_days != self.retention_days:
@@ -416,29 +391,18 @@ class Audit:
                 result["old_directory_retained"] = old_directory_retained
             return result
 
-    def _new_generation(self) -> str:
-        generation = uuid.uuid4().hex
-        (self.path / generation).mkdir(mode=0o700)
-        return generation
+    # -- record files -------------------------------------------------------------
+    def _record_path(self, sequence: int) -> Path:
+        return self.path / f"{(sequence - 1) // 1000:08d}" / f"{sequence:016d}.audit"
 
-    def _clean_orphan_generations(self) -> None:
-        for candidate in self.path.iterdir():
-            name = candidate.name
-            if (name != self.generation and len(name) == 32 and
-                    all(c in "0123456789abcdef" for c in name)):
-                _private_directory(candidate)
-                shutil.rmtree(candidate)
+    def _encode(self, record: dict) -> bytes:
+        return base64.b64encode(self.store.cipher.encrypt(json.dumps(record, ensure_ascii=False).encode()))
 
-    def _activate(self, generation: str) -> None:
-        _atomic_bytes(self.index_path, generation.encode("ascii"))
-        _sync_directory(self.store.root)
-        self.generation = generation
+    def _decode(self, line: bytes) -> dict:
+        return json.loads(self.store.cipher.decrypt(base64.b64decode(line, validate=True)))
 
-    def _record_path(self, sequence: int, generation: str | None = None) -> Path:
-        return self.path / (generation or self.generation) / f"{(sequence - 1) // 1000:08d}" / f"{sequence:016d}.audit"
-
-    def _put_line(self, sequence: int, line: bytes, generation: str | None = None) -> None:
-        destination = self._record_path(sequence, generation)
+    def _put_line(self, sequence: int, line: bytes) -> None:
+        destination = self._record_path(sequence)
         new_shard = not destination.parent.exists()
         destination.parent.mkdir(mode=0o700, exist_ok=True)
         _private_directory(destination.parent)
@@ -456,73 +420,47 @@ class Audit:
             if os.path.exists(temporary):
                 os.unlink(temporary)
 
-    def _read_generation(self, generation: str) -> list[dict]:
-        root = self.path / generation
-        _private_directory(root)
-        output: list[dict] = []
-        previous = ""
-        for shard in sorted(root.iterdir()):
-            _private_directory(shard)
-            for path in sorted(shard.iterdir()):
+    def _scan(self) -> Iterator[tuple[int, dict | None, str | None, str | None]]:
+        """Yield (sequence, record, hash of the original record, problem) for every position in the log."""
+        files: dict[int, Path] = {}
+        for shard in sorted(self.path.iterdir()):
+            if not shard.is_dir() or shard.is_symlink():
+                continue
+            for path in shard.iterdir():
                 if path.name.startswith(".record-"):
+                    path.unlink(missing_ok=True)
+                elif path.suffix == ".audit" and path.stem.isdigit():
+                    files[int(path.stem)] = path
+        previous: str | None = ""
+        for sequence in range(1, max(files, default=0) + 1):
+            path, record, problem = files.get(sequence), None, None
+            digest: str | None = None
+            if path is None:
+                problem = "missing"
+            else:
+                try:
+                    if path != self._record_path(sequence):
+                        raise ValueError
                     _private_file(path)
-                    path.unlink()
-                    continue
-                if path.suffix != ".audit":
-                    raise ValueError("Unexpected audit record file.")
-                _private_file(path)
-                sequence = len(output) + 1
-                if path != self._record_path(sequence, generation):
-                    raise ValueError("Audit record chain is damaged.")
-                line = path.read_bytes()
-                record = json.loads(self.store.cipher.decrypt(base64.b64decode(line, validate=True)))
-                if record["sequence"] != sequence or record["previous"] != previous:
-                    raise ValueError("Audit record chain is damaged.")
-                previous = hashlib.sha256(line).hexdigest()
-                record["_hash"] = previous
-                output.append(record)
-        return output
-
-    def _migrate_legacy(self) -> None:
-        previous = ""
-        sequence = 0
-        with self.legacy_path.open("rb") as source:
-            for raw in source:
-                line = raw.rstrip(b"\r\n")
-                record = json.loads(self.store.cipher.decrypt(base64.b64decode(line, validate=True)))
-                sequence += 1
-                if record["sequence"] != sequence or record["previous"] != previous:
-                    raise ValueError("Audit chain is damaged.")
-                self._put_line(sequence, line)
-                previous = hashlib.sha256(line).hexdigest()
-        self._activate(self.generation)
-
-    def _legacy_matches(self, records: list[dict]) -> bool:
-        count = 0
-        with self.legacy_path.open("rb") as source:
-            for sequence, raw in enumerate(source, 1):
-                count = sequence
-                if sequence > len(records):
-                    return False
-                if hashlib.sha256(raw.rstrip(b"\r\n")).hexdigest() != records[sequence - 1]["_hash"]:
-                    return False
-        return count == len(records)
-
-    def _index_records(self, records: list[dict]) -> None:
-        self._hashes = [record["_hash"] for record in records]
-        self._grants: dict[str, list[int]] = {}
-        self._summaries: dict[str, dict] = {}
-        self._grant_last: dict[str, datetime] = {}
-        self._global_oldest: datetime | None = None
-        for record in records:
-            self._index_record(record)
+                    line = path.read_bytes()
+                    record = self._decode(line)
+                    if record["sequence"] != sequence:
+                        raise ValueError
+                    digest = record["hash"] if record.get("deleted") else hashlib.sha256(line).hexdigest()
+                except (InvalidToken, ValueError, KeyError, TypeError, OSError):
+                    record, digest, problem = None, None, "damaged"
+                else:
+                    if previous is not None and record["previous"] != previous:
+                        problem = "does not follow the record before it"
+            yield sequence, record, digest, problem
+            previous = digest
 
     def _index_record(self, record: dict) -> None:
         context = record.get("context") or {}
         grant = context.get("grant")
         timestamp = datetime.fromisoformat(record["utc"])
         if not grant:
-            self._global_oldest = min(self._global_oldest or timestamp, timestamp)
+            self._global.append((timestamp, record["sequence"]))
             return
         self._grant_last[grant] = max(self._grant_last.get(grant, timestamp), timestamp)
         self._grants.setdefault(grant, []).append(record["sequence"])
@@ -533,6 +471,7 @@ class Audit:
             "lastUtc": record["utc"],
         }
 
+    # -- reading --------------------------------------------------------------------
     def grant_ids(self) -> list[str]:
         with self.lock:
             return list(self._grants)
@@ -540,27 +479,22 @@ class Audit:
     def grant_version(self, grant_id: str) -> tuple[str, int]:
         with self.lock:
             sequences = self._grants.get(grant_id, [])
-            return self.generation, sequences[-1] if sequences else 0
+            return str(len(sequences)), sequences[-1] if sequences else 0
 
     def log_summaries(self) -> list[dict]:
         with self.lock:
             return [dict(summary) for summary in self._summaries.values()]
 
     def records(self) -> list[dict]:
+        """Every kept record, refusing a log whose chain does not verify."""
         with self.lock:
-            return self._read_generation(self.generation)
-
-    def write(self, kind: str, context: dict, data: Any = None) -> dict:
-        with self.lock:
-            record = {"sequence": self.sequence + 1, "utc": utc_now(), "kind": kind,
-                      "context": context, "data": data, "previous": self.previous}
-            line = base64.b64encode(self.store.cipher.encrypt(json.dumps(record, ensure_ascii=False).encode()))
-            self._put_line(self.sequence + 1, line)
-            self.sequence += 1
-            self.previous = hashlib.sha256(line).hexdigest()
-            self._hashes.append(self.previous)
-            self._index_record(record)
-            return record
+            output = []
+            for _, record, digest, problem in self._scan():
+                if problem:
+                    raise ValueError("Audit record chain is damaged.")
+                if not record.get("deleted"):
+                    output.append({**record, "_hash": digest})
+            return output
 
     def session(self, grant_id: str) -> list[dict]:
         with self.lock:
@@ -571,59 +505,117 @@ class Audit:
                 line = path.read_bytes()
                 if hashlib.sha256(line).hexdigest() != self._hashes[sequence - 1]:
                     raise ValueError("Audit record chain is damaged.")
-                record = json.loads(self.store.cipher.decrypt(base64.b64decode(line, validate=True)))
-                if (record["sequence"] != sequence or
-                        record["previous"] != (self._hashes[sequence - 2] if sequence > 1 else "") or
-                        record.get("context", {}).get("grant") != grant_id):
+                record = self._decode(line)
+                if record["sequence"] != sequence or (record.get("context") or {}).get("grant") != grant_id:
                     raise ValueError("Audit record chain is damaged.")
                 output.append(record)
             return output
 
+    # -- backups ----------------------------------------------------------------------
+    def export(self) -> list[list | None]:
+        """Every position in the log: its content, or None where a record was deleted or is damaged."""
+        with self.lock:
+            return [[record["utc"], record["kind"], record["context"], record["data"]]
+                    if record and not record.get("deleted") else None for _, record, _, _ in self._scan()]
+
+    def replace(self, entries: list[list | None]) -> None:
+        """Start the log from a backup, keeping record numbers, then add what this installation recorded so far."""
+        with self.lock:
+            own = [entry for entry in self.export() if entry]
+            for shard in list(self.path.iterdir()):
+                shutil.rmtree(shard)
+            self._reset_index()
+            self.problems = []
+            for entry in entries:
+                if entry is None:
+                    self._append_marker()
+                else:
+                    self._append(*entry)
+            for entry in own:
+                self._append(*entry)
+
+    def _append_marker(self) -> None:
+        sequence = self.sequence + 1
+        gone = hashlib.sha256(b"not in backup" + str(sequence).encode()).hexdigest()
+        self._put_line(sequence, self._encode({"sequence": sequence, "deleted": True, "hash": gone, "previous": self.previous}))
+        self.sequence, self.previous = sequence, gone
+        self._hashes.append(gone)
+
+    # -- writing --------------------------------------------------------------------
+    def write(self, kind: str, context: dict, data: Any = None) -> dict:
+        with self._held_lock:
+            if not self.ready:
+                if len(self._held) < self.HELD_LIMIT:
+                    self._held.append((utc_now(), kind, context, data))
+                else:
+                    self._held_dropped += 1
+                return {"kind": kind, "context": context, "data": data}
+        with self.lock:
+            return self._append(utc_now(), kind, context, data)
+
+    def _append(self, utc: str, kind: str, context: dict, data: Any) -> dict:
+        record = {"sequence": self.sequence + 1, "utc": utc, "kind": kind,
+                  "context": context, "data": data, "previous": self.previous}
+        line = self._encode(record)
+        self._put_line(self.sequence + 1, line)
+        self.sequence += 1
+        self.previous = hashlib.sha256(line).hexdigest()
+        self._hashes.append(self.previous)
+        self._index_record(record)
+        self._write_head()
+        return record
+
+    def _write_head(self) -> None:
+        # Not synced: after a power cut the head may lag behind the records, which is harmless.
+        head = {"sequence": self.sequence, "hash": self.previous, "problems": self.problems}
+        _atomic_bytes(self.store.path("activity-head"),
+                      self.store.cipher.encrypt(json.dumps(head).encode()), sync=False)
+
+    def _erase(self, sequences: list[int]) -> None:
+        """Replace records with markers that keep their place and hash in the chain."""
+        for start in range(0, len(sequences), 100):
+            with self.lock:  # released between batches so other activity keeps flowing
+                shards = set()
+                for sequence in sequences[start:start + 100]:
+                    path = self._record_path(sequence)
+                    marker = {"sequence": sequence, "deleted": True, "hash": self._hashes[sequence - 1],
+                              "previous": (self._hashes[sequence - 2] or "") if sequence > 1 else ""}
+                    _atomic_bytes(path, self._encode(marker), sync=False)
+                    shards.add(path.parent)
+                for shard in shards:
+                    _sync_directory(shard)
+
+    def _forget(self, grant_id: str) -> list[int]:
+        self._summaries.pop(grant_id, None)
+        self._grant_last.pop(grant_id, None)
+        return self._grants.pop(grant_id, [])
+
     def delete_session(self, grant_id: str) -> None:
         with self.lock:
-            kept = [record for record in self.records() if record.get("context", {}).get("grant") != grant_id]
-            self._replace_records(kept, "session_log_deleted", {"note": "A user deleted one ended session log."})
-
-    def _replace_records(self, kept: list[dict], kind: str, data: dict) -> None:
-        previous = ""
-        generation = self._new_generation()
-        try:
-            for sequence, record in enumerate(kept, 1):
-                record = {k: v for k, v in record.items() if k != "_hash"}
-                record["sequence"] = sequence
-                record["previous"] = previous
-                line = base64.b64encode(self.store.cipher.encrypt(json.dumps(record, ensure_ascii=False).encode()))
-                self._put_line(sequence, line, generation)
-                previous = hashlib.sha256(line).hexdigest()
-            old_generation = self.generation
-            self._activate(generation)
-        except Exception:
-            shutil.rmtree(self.path / generation)
-            raise
-        self.sequence = len(kept)
-        self.previous = previous
-        self._index_records(self._read_generation(generation))
-        try:
-            self.write(kind, {}, data)
-        finally:
-            shutil.rmtree(self.path / old_generation)
+            summary = self._summaries.get(grant_id, {})
+            sequences = self._forget(grant_id)
+        if not sequences:
+            return
+        self._erase(sequences)
+        self.write("session_log_deleted", {}, {
+            "session": grant_id, "agent": summary.get("agent"), "connection": summary.get("connection"),
+            "last_activity": summary.get("lastUtc"), "records": len(sequences)})
 
     def prune(self, active_grants: set[str] | None = None, *, now: datetime | None = None) -> set[str]:
-        if self.retention_days is None:
+        if self.retention_days is None or not self.ready:
             return set()
         cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=self.retention_days)
         with self.lock:
             expired = {grant for grant, timestamp in self._grant_last.items()
                        if timestamp < cutoff and grant not in (active_grants or set())}
-            if not expired and (self._global_oldest is None or self._global_oldest >= cutoff):
+            sequences = [sequence for timestamp, sequence in self._global if timestamp < cutoff]
+            if not expired and not sequences:
                 return set()
-            records = self.records()
-            kept = [record for record in records
-                    if ((record.get("context") or {}).get("grant") not in expired
-                        and ((record.get("context") or {}).get("grant")
-                             or datetime.fromisoformat(record["utc"]) >= cutoff))]
-            if len(kept) != len(records):
-                self._replace_records(kept, "activity_retention_applied",
-                                      {"retention_days": self.retention_days,
-                                       "sessions_deleted": len(expired), "records_deleted": len(records) - len(kept)})
-            return expired
+            self._global = [item for item in self._global if item[0] >= cutoff]
+            for grant in expired:
+                sequences.extend(self._forget(grant))
+        self._erase(sorted(sequences))
+        self.write("activity_retention_applied", {}, {"retention_days": self.retention_days,
+                                                      "sessions_deleted": len(expired),
+                                                      "records_deleted": len(sequences)})
+        return expired

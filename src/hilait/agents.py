@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any
 
 from .files import FileService
 from .sessions import SessionManager, SSHConnectionError, probe_ssh
 from .storage import Audit, Store, utc_now
 from .transfers import TransferArea
 
+LOG = logging.getLogger(__name__)
 SCOPES = {"None": 0, "Remote": 1, "LocalTransfers": 2}
 ENDED = {"Denied", "Expired", "Revoked", "Closed"}
 AGENT_WARNING = ("NO SHENANIGANS. Hilait records agent activity for review. Obfuscated or concealed "
@@ -75,14 +76,14 @@ class Grant:
     last_activity: float = field(default_factory=time.monotonic)
     human_controlled: bool = False
     active_ops: int = 0
-    sudo_consent: bool = False
+    waiting_for_sudo: bool = False
 
     def public(self) -> dict:
         return {"access": self.id, "agentId": self.agent_id, "agent": self.agent,
                 "connection": self.connection, "profile": self.profile_id,
                 "purpose": self.purpose, "fileAccess": self.file_access, "privilege": self.privilege,
                 "state": self.state, "session": self.session_id, "localFolder": self.local_folder,
-                "requestedUtc": self.requested_utc}
+                "requestedUtc": self.requested_utc, "waitingForSudo": self.waiting_for_sudo}
 
     def context(self) -> dict:
         return {"grant": self.id, "agentId": self.agent_id, "agent": self.agent,
@@ -100,6 +101,7 @@ class AgentRuntime:
         self.lock = asyncio.Lock()
         self.notifications: set[asyncio.Queue] = set()
         self.on_pending = None
+        self.on_ended = None
         self.probe = probe_ssh  # replaced in tests that have no SSH server to reach
         self.approving: set[str] = set()
         sessions.on_close = self._session_closed
@@ -304,6 +306,8 @@ class AgentRuntime:
             self.change(grant, "Expired", "Approval request expired")
         if active and grant.state != "Approved":
             raise PermissionError(f"Access is {grant.state}; wait for or obtain human approval.")
+        if active and grant.waiting_for_sudo:
+            raise PermissionError("A sudo request is still waiting for a decision or running.")
         if files and SCOPES[grant.file_access] < SCOPES["Remote"]:
             raise PermissionError("Remote file access was not requested and approved.")
         if local and grant.file_access != "LocalTransfers":
@@ -346,7 +350,7 @@ class AgentRuntime:
                 raise PermissionError("SSH credentials changed while the connection was opening.")
         except (KeyError, PermissionError, ValueError):
             await self.sessions.close(session.id, "Access changed while SSH was opening")
-            raise PermissionError("Access changed while the SSH connection was opening.")
+            raise PermissionError("Access changed while the SSH connection was opening.") from None
         grant.session_id, grant.local_folder = session.id, local_folder
         self.change(grant, "Approved", "Connection request approved by user")
         if duration_hours or permanent:
@@ -376,17 +380,20 @@ class AgentRuntime:
             grant.last_activity = time.monotonic()
         self.audit.write("access_state_changed", grant.context(), {"state": state, "reason": reason})
         self._notify({"type": "access", "grant": grant.public()})
+        if state in ENDED and self.on_ended:
+            self.on_ended(grant)
 
     def _session_closed(self, session) -> None:
         if session.grant_id and (grant := self.grants.get(session.grant_id)) and grant.state not in ENDED:
             self.change(grant, "Closed", "SSH session closed")
         self._notify({"type": "session_closed", "session": session.id})
 
-    async def release(self, agent: dict, grant_id: str, close_connection: bool = False) -> dict:
+    async def release(self, agent: dict, grant_id: str) -> dict:
+        """End the grant and its SSH session: a released session would otherwise stay open with nobody watching."""
         grant = self.owned(agent, grant_id)
         if grant.state not in ENDED:
             self.change(grant, "Revoked", "Agent released access after completing its purpose")
-        if close_connection and grant.session_id:
+        if grant.session_id:
             await self.sessions.close(grant.session_id, "Agent completed its purpose")
         return grant.public()
 
@@ -405,11 +412,20 @@ class AgentRuntime:
     async def idle_loop(self) -> None:
         while True:
             await asyncio.sleep(5)
-            self.expire_pending()
-            for grant in list(self.grants.values()):
-                if grant.state not in {"Approved", "Paused"} or not grant.session_id or grant.human_controlled or grant.active_ops:
-                    continue
-                minutes = self.idle_timeout_minutes(grant.profile_id)
-                if minutes > 0 and time.monotonic() - grant.last_activity > 60 * minutes:
+            try:
+                await self.close_idle()
+            except Exception:  # one failure (a full disk, say) must not end idle timeouts for good
+                LOG.exception("Idle check failed; trying again")
+
+    async def close_idle(self) -> None:
+        self.expire_pending()
+        for grant in list(self.grants.values()):
+            if (grant.state not in {"Approved", "Paused"} or not grant.session_id or grant.human_controlled
+                    or grant.active_ops or grant.waiting_for_sudo):
+                continue
+            minutes = self.idle_timeout_minutes(grant.profile_id)
+            if minutes > 0 and time.monotonic() - grant.last_activity > 60 * minutes:
+                try:
                     self.audit.write("agent_idle_timeout", grant.context(), {"minutes": minutes})
+                finally:
                     await self.sessions.close(grant.session_id, "Agent inactivity timeout")

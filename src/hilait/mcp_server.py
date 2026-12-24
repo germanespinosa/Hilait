@@ -51,7 +51,7 @@ def build_mcp(server_url: str | None = None, ca_cert: str | None = None) -> MCPS
                 raise ToolError(str(message))
             return response.json()
 
-    @mcp.tool(description="Ask the OTP-signed-in Hilait administrator to create an agent identity for this server. Use this before other tools when no token has been configured. State who you are and why you need access; no machine access is granted automatically.")
+    @mcp.tool(description="Ask the Hilait administrator to create an agent identity for this server. Use this before other tools when no token has been configured. State who you are and why you need access; no machine access is granted automatically.")
     def request_agent_token(name: str, reason: str) -> dict:
         if token:
             return {"state": "Already enrolled", "ready": True, "warning": AGENT_WARNING}
@@ -62,7 +62,7 @@ def build_mcp(server_url: str | None = None, ca_cert: str | None = None) -> MCPS
         atomic_json(credential_file, saved)
         return {**result, "instruction": "Wait for the Hilait administrator to approve this request, then call agent_token_status."}
 
-    @mcp.tool(description="Check the pending agent-token request. Once the OTP-signed-in administrator approves it, the token is saved privately on this computer and the other Hilait tools become available.")
+    @mcp.tool(description="Check the pending agent-token request. Once the administrator approves it, the token is saved privately on this computer and the other Hilait tools become available.")
     def agent_token_status() -> dict:
         nonlocal token
         pending = saved.get("pending")
@@ -115,7 +115,7 @@ def register_agent_tools(mcp: MCPServer, call: Callable[[str, dict], Awaitable[A
     async def connections() -> list[dict]:
         return await call("connections", {})
 
-    @mcp.tool(description="Request a fresh SSH session for a detailed stated purpose (80–8000 characters). Include desired fileAccess: None, Remote, or LocalTransfers (Remote plus copies through a Hilait-managed transfer folder on the server). Request privilege=normal or elevated on machines with separate accounts; omit it for single-account machines. Elevated requires separate approval and stronger review. NO SHENANIGANS: activity is logged and reviewed; obfuscation or suspicious behavior may revoke access. Hilait first checks that the machine's SSH service answers; if it does not, the call fails at once with the reason and no request is created. The session closes after idleTimeoutMinutes (in the result; 0 = never) without any tool call from this agent, so poll terminal_read while a long command runs. When done, call release_access with closeConnection=true.")
+    @mcp.tool(description="Request a fresh SSH session for a detailed stated purpose (80–8000 characters). Include desired fileAccess: None, Remote, or LocalTransfers (Remote plus copies through a Hilait-managed transfer folder on the server). Request privilege=normal or elevated on machines with separate accounts; omit it for single-account machines. Elevated requires separate approval and stronger review. NO SHENANIGANS: activity is logged and reviewed; obfuscation or suspicious behavior may revoke access. Hilait first checks that the machine's SSH service answers; if it does not, the call fails at once with the reason and no request is created. The session closes after idleTimeoutMinutes (in the result; 0 = never) without any tool call from this agent, so poll terminal_read while a long command runs. When done, call release_access.")
     async def request_access(connection: str, purpose: str, fileAccess: str = "None", privilege: str | None = None) -> dict:
         return await call("request_access", locals())
 
@@ -123,8 +123,8 @@ def register_agent_tools(mcp: MCPServer, call: Callable[[str, dict], Awaitable[A
     async def access_status(access: str) -> dict:
         return await call("access_status", locals())
 
-    @mcp.tool(description="Release this agent's access after completing the purpose. Set closeConnection=true to close the dedicated SSH session.")
-    async def release_access(access: str, closeConnection: bool = True) -> dict:
+    @mcp.tool(description="Release this agent's access after completing the purpose. The dedicated SSH session is closed.")
+    async def release_access(access: str) -> dict:
         return await call("release_access", locals())
 
     @mcp.tool(description="Write exactly one of text or base64 bytes to the same visible interactive PTY the user sees. No newline is appended; end a command with \\r (Enter). Windows shells treat \\n as a continuation line. Read output from the returned cursor. For long commands keep polling terminal_read: the session closes after idleTimeoutMinutes without tool calls.")

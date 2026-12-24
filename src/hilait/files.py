@@ -48,6 +48,14 @@ def local_path(root: str, value: str, *, exists: bool = False) -> Path:
     return resolved
 
 
+def child_name(name: str, *, windows: bool = False) -> str:
+    """A directory entry reported by a remote server. Never trust it to be a single path component."""
+    if (not isinstance(name, str) or name in {"", ".", ".."} or "/" in name or "\x00" in name
+            or (windows and ("\\" in name or ":" in name))):
+        raise PermissionError(f"The remote server sent an unsafe file name ({name!r}); the copy was stopped.")
+    return name
+
+
 def info(attrs, name: str) -> dict:
     mode = attrs.st_mode or 0
     return {"name": name, "size": attrs.st_size or 0, "mode": oct(stat.S_IMODE(mode)),
@@ -191,7 +199,7 @@ class FileService:
         remote = remote_path(path, source.profile.get("platform") == "windows")
         dest = remote_path(destination, target.profile.get("platform") == "windows")
         with source.client.open_sftp() as from_sftp, target.client.open_sftp() as to_sftp:
-            _copy_remote(from_sftp, remote, to_sftp, dest)
+            _copy_remote(from_sftp, remote, to_sftp, dest, windows=target.profile.get("platform") == "windows")
         return {"source": remote, "destination": dest}
 
 
@@ -216,7 +224,7 @@ def _delete(sftp, path: str, recursive: bool, depth: int = 0) -> None:
         if children and not recursive:
             raise ValueError("Directory is not empty; request recursive deletion.")
         for name in children:
-            _delete(sftp, posixpath.join(path, name), recursive, depth + 1)
+            _delete(sftp, posixpath.join(path, child_name(name)), recursive, depth + 1)
         sftp.rmdir(path)
     else:
         sftp.remove(path)
@@ -232,14 +240,15 @@ def _ensure_copyable(sftp, path: str, destination_exists: bool) -> int:
     return mode
 
 
-def _copy_remote(source, path: str, target, dest: str, depth: int = 0) -> None:
+def _copy_remote(source, path: str, target, dest: str, depth: int = 0, *, windows: bool = False) -> None:
     if depth > 64:
         raise ValueError("Directory depth exceeds 64.")
     mode = _ensure_copyable(source, path, _exists(target, dest))
     if stat.S_ISDIR(mode):
         target.mkdir(dest)
         for name in source.listdir(path):
-            _copy_remote(source, posixpath.join(path, name), target, posixpath.join(dest, name), depth + 1)
+            name = child_name(name, windows=windows)
+            _copy_remote(source, posixpath.join(path, name), target, posixpath.join(dest, name), depth + 1, windows=windows)
     else:
         temp = dest + "." + uuid.uuid4().hex + ".part"
         try:
@@ -280,6 +289,7 @@ def _download(sftp, remote: str, local: Path, depth: int = 0) -> None:
     if stat.S_ISDIR(mode):
         local.mkdir()
         for name in sftp.listdir(remote):
+            name = child_name(name, windows=os.name == "nt")
             _download(sftp, posixpath.join(remote, name), local / name, depth + 1)
     else:
         temp = local.with_name(local.name + "." + uuid.uuid4().hex + ".part")

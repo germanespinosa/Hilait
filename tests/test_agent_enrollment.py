@@ -8,18 +8,19 @@ from fastapi.testclient import TestClient
 
 from hilait import mcp_server
 from hilait.server import create_app
+from soft_authenticator import sign_in
 
 
 @pytest.mark.asyncio
-async def test_agent_enrollment_requires_otp_and_private_claim(tmp_path, activate_otp):
+async def test_agent_enrollment_requires_unlocked_hilait_and_private_claim(tmp_path, unlock):
     app = create_app(tmp_path)
     runtime = app.state.runtime
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://hilait.example") as client:
         discovery = (await client.get("/.well-known/hilait")).json()
         assert discovery["mcp"]["args"] == ["mcp", "--server", "https://hilait.example"]
         request = {"name": "Review agent", "reason": "I need to inspect the approved machines and report on their state."}
-        assert (await client.post("/api/agent-enrollment", json=request)).status_code == 403
-        admin_session = activate_otp(runtime)
+        assert (await client.post("/api/agent-enrollment", json=request)).status_code == 423
+        admin_session = unlock(runtime)
         admin = {"Authorization": "Bearer " + admin_session}
         runtime.store.save_profiles([
             {"id": "one", "name": "One", "host": "one.example", "username": "root", "port": 22, "allowed_agent_ids": None},
@@ -34,8 +35,8 @@ async def test_agent_enrollment_requires_otp_and_private_claim(tmp_path, activat
         assert (await client.post(status_url, json={"claim": "wrong"})).status_code == 404
         assert (await client.post(status_url, json={"claim": item["claim"]})).json()["state"] == "Pending"
         assert (await client.post(f"/api/agent-enrollment/{item['id']}/approve",
-                                  headers={"Authorization": "Bearer " + runtime.store.admin_token},
-                                  json={"connection_ids": ["one"]})).status_code == 403
+                                  headers={"Authorization": "Bearer not-a-session"},
+                                  json={"connection_ids": ["one"]})).status_code == 401
         approved = await client.post(f"/api/agent-enrollment/{item['id']}/approve", headers=admin,
                                      json={"connection_ids": ["one"]})
         assert approved.status_code == 200, approved.text
@@ -43,6 +44,8 @@ async def test_agent_enrollment_requires_otp_and_private_claim(tmp_path, activat
         claimed = (await client.post(status_url, json={"claim": item["claim"]})).json()
         assert claimed["state"] == "Approved" and len(claimed["token"]) == 64
         restarted = create_app(tmp_path)
+        sign_in(restarted.state.runtime.passkeys, runtime.authenticator)
+        restarted.state.runtime.load_unlocked()
         assert restarted.state.runtime.enrollment.status(item["id"], item["claim"])["token"] == claimed["token"]
         headers = {"Authorization": "Bearer " + claimed["token"]}
         visible = (await client.post("/agent/connections", headers=headers, json={})).json()
@@ -53,9 +56,9 @@ async def test_agent_enrollment_requires_otp_and_private_claim(tmp_path, activat
 
 
 @pytest.mark.asyncio
-async def test_agent_enrollment_denial_and_expiry(tmp_path, activate_otp, monkeypatch):
+async def test_agent_enrollment_denial_and_expiry(tmp_path, unlock, monkeypatch):
     app = create_app(tmp_path)
-    admin = {"Authorization": "Bearer " + activate_otp(app.state.runtime)}
+    admin = {"Authorization": "Bearer " + unlock(app.state.runtime)}
     clock = [1000.0]
     monkeypatch.setattr("hilait.enrollment.time.monotonic", lambda: clock[0])
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://hilait.example") as client:
@@ -73,9 +76,9 @@ async def test_agent_enrollment_denial_and_expiry(tmp_path, activate_otp, monkey
                                   json={"connection_ids": []})).status_code == 400
 
 
-def test_mcp_bootstrap_stores_token_without_exposing_it_to_agent(tmp_path, activate_otp, monkeypatch):
+def test_mcp_bootstrap_stores_token_without_exposing_it_to_agent(tmp_path, unlock, monkeypatch):
     app = create_app(tmp_path / "server")
-    session = activate_otp(app.state.runtime)
+    session = unlock(app.state.runtime)
     app.state.runtime.store.save_profiles([{"id": "machine", "name": "Machine", "host": "host.example",
                                            "username": "root", "port": 22, "allowed_agent_ids": None}])
     monkeypatch.setattr(mcp_server, "user_data_path", lambda *args: tmp_path / "client")

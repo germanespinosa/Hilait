@@ -2,7 +2,6 @@
 import json
 import os
 import sys
-import time
 from pathlib import Path
 
 import httpx
@@ -10,9 +9,9 @@ import pytest
 
 import hilait.updates as updates_module
 from hilait import __version__
-from hilait.admin_auth import totp
-from hilait.server import Runtime, create_app
+from hilait.server import create_app
 from hilait.updater import UPDATER_VERSION, Updater, read_request
+from soft_authenticator import confirmed
 
 COMMITS = {"9" * 40: "9.9.9", "8" * 40: "0.1.58", "5" * 40: __version__, "4" * 40: "0.1.40"}
 RELEASES = {"releases": [
@@ -31,67 +30,39 @@ def use_github_fixture(runtime):
     runtime.updates.client_factory = lambda **kw: real(transport=httpx.MockTransport(handler), **kw)
 
 
-def next_code(runtime):
-    return totp(runtime.auth._settings()["seed"], time.time() + 30)
-
-
-def install_marker(runtime):
-    folder = runtime.store.root / "update"
-    folder.mkdir(mode=0o700, exist_ok=True)
-    (folder / "updater.json").write_text(json.dumps({"updater_version": 1}))
-
-
-@pytest.mark.asyncio
-async def test_overview_request_and_handoff(tmp_path, activate_otp):
+async def test_overview_and_request(tmp_path, unlock):
     app = create_app(tmp_path / "data")
     runtime = app.state.runtime
     use_github_fixture(runtime)
-    session = activate_otp(runtime)
-    headers = {"Authorization": "Bearer " + session}
+    headers = {"Authorization": "Bearer " + unlock(runtime)}
+    runtime.updates.status_dir = tmp_path / "status"
+    runtime.updates.status_dir.mkdir()
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
-        health = (await client.get("/health")).json()
-        assert health == {"status": "ready", "version": __version__}
+        async def update(version):
+            check = await confirmed(client, headers, runtime.authenticator, "hilait_update", version)
+            return await client.post("/api/update", json={"version": version, **check}, headers=headers)
+        assert (await client.get("/health")).json() == {"status": "ready", "version": __version__}
         overview = (await client.get("/api/update", headers=headers)).json()
         assert overview["current"] == __version__ and overview["latest"] == "9.9.9"
-        assert [r["version"] for r in overview["releases"]][:3] == ["9.9.9", __version__, "0.1.58"]
+        assert [r["version"] for r in overview["releases"]] == ["9.9.9", __version__, "0.1.58", "0.1.40"]
         assert overview["releases"][0]["newer"] and overview["releases"][1]["current"]
-        assert overview["releases"][0]["notes"] == ["Big fix"]
-        assert overview["releases"][-1]["version"] == "0.1.40" and overview["releases"][-1]["self_updating"] is False
-        assert overview["updater"] is None and overview["confirm"] == "code"
+        assert overview["releases"][0]["notes"] == ["Big fix"] and overview["updater"] is None
         assert overview["setup_command"].startswith("sudo ") and overview["setup_command"].endswith("updater install")
 
-        refused = await client.post("/api/update", json={"version": "9.9.9", "code": next_code(runtime)}, headers=headers)
+        refused = await update("9.9.9")
         assert refused.status_code == 400 and "not installed" in refused.json()["error"]
-        install_marker(runtime)
-        wrong = await client.post("/api/update", json={"version": "9.9.9", "code": "000000"}, headers=headers)
-        assert wrong.status_code == 400
-        unknown = await client.post("/api/update", json={"version": "8.8.8", "code": next_code(runtime)}, headers=headers)
+        (runtime.updates.status_dir / "updater.json").write_text(json.dumps({"updater_version": 1}))
+        unconfirmed = await client.post("/api/update", json={"version": "9.9.9"}, headers=headers)
+        assert unconfirmed.status_code == 403  # always asks, whatever the approval policy says
+        unknown = await update("8.8.8")
         assert unknown.status_code == 400 and "not a published release" in unknown.json()["error"]
-        runtime.auth.store.write_secure("admin-otp.json", {**runtime.auth._settings(), "last_step": -1})
-        ok = await client.post("/api/update", json={"version": "9.9.9", "code": next_code(runtime)}, headers=headers)
-        assert ok.status_code == 200 and ok.json()["phase"] == "queued"
-        request = read_request(runtime.store.root / "update" / "request.json")
-        assert request["version"] == "9.9.9"
+        ok = await update("9.9.9")
+        assert ok.status_code == 200 and ok.json()["phase"] == "queued", ok.text
+        assert read_request(runtime.store.root / "update" / "request.json")["version"] == "9.9.9"
         status = (await client.get("/api/update/status", headers=headers)).json()
         assert status["phase"] == "queued" and status["current"] == __version__
-        busy = await client.post("/api/update", json={"version": "9.9.9", "code": next_code(runtime)}, headers=headers)
+        busy = await update("9.9.9")
         assert busy.status_code == 400 and "already in progress" in busy.json()["error"]
-        assert (runtime.store.root / "update-handoff.enc").exists()
-
-    # The restarted process accepts the same browser session, once.
-    restarted = Runtime(tmp_path / "data")
-    assert restarted.auth.valid(session)
-    assert not (restarted.store.root / "update-handoff.enc").exists()
-    assert not Runtime(tmp_path / "data").auth.valid(session)
-
-
-def test_stale_handoff_is_ignored(tmp_path, activate_otp):
-    runtime = Runtime(tmp_path / "data")
-    session = activate_otp(runtime)
-    runtime.updates.save_handoff()
-    data = runtime.store.read_secure("update-handoff.enc", {})
-    runtime.store.write_secure("update-handoff.enc", {**data, "created": time.time() - 3600})
-    assert not Runtime(tmp_path / "data").auth.valid(session)
 
 
 class FakeSystem:
@@ -133,7 +104,7 @@ def updater_for(tmp_path, system, version="9.9.9"):
     (folder / "request.json").write_text(json.dumps({"id": "a" * 32, "version": version}))
     config = {"python": "/opt/hilait-venv/bin/python", "unit": "hilait.service", "repo": "germanespinosa/Hilait",
               "data_dir": str(tmp_path), "health_url": "http://127.0.0.1:8765/health",
-              "unit_dir": str(tmp_path / "units"), "transfer_dir": str(tmp_path / "transfers")}
+              "unit_dir": str(tmp_path / "units"), "status_dir": str(tmp_path / "status"), "transfer_dir": str(tmp_path / "transfers")}
     return Updater(config, run=system.run, fetch=system.fetch, sleep=lambda s: None)
 
 
@@ -145,7 +116,7 @@ def test_updater_installs_restarts_and_reports(tmp_path):
     pip = next(c for c in system.commands if c[1:3] == ["-m", "pip"])
     assert pip[-1] == f"https://github.com/germanespinosa/Hilait/archive/{'9' * 40}.zip"
     assert not (tmp_path / "update" / "request.json").exists()
-    assert json.loads((tmp_path / "update" / "status.json").read_text())["phase"] == "done"
+    assert json.loads((tmp_path / "status" / "status.json").read_text())["phase"] == "done"
 
 
 def test_updater_install_failure_does_not_restart(tmp_path):
@@ -178,14 +149,14 @@ def test_installer_writes_units_and_marker(tmp_path):
         unit="hilait.service", python="/opt/hilait-venv/bin/python", user=user, data_dir=str(tmp_path / "data"),
         transfer_dir=str(tmp_path / "hilait-transfers"),
         health_url="http://127.0.0.1:8765/health", unit_dir=tmp_path / "units", lib_dir=tmp_path / "lib",
-        config_path=tmp_path / "etc" / "updater.json", systemctl=False)
+        config_path=tmp_path / "etc" / "updater.json", status_dir=tmp_path / "status", systemctl=False)
     path_unit = (tmp_path / "units" / "hilait-update.path").read_text()
     assert f"PathChanged={tmp_path / 'data' / 'update' / 'request.json'}" in path_unit
     service = (tmp_path / "units" / "hilait-update.service").read_text()
     assert f"{tmp_path / 'lib' / 'updater.py'} --config {tmp_path / 'etc' / 'updater.json'}" in service
     assert json.loads((tmp_path / "etc" / "updater.json").read_text())["repo"] == "germanespinosa/Hilait"
     assert (tmp_path / "lib" / "updater.py").read_text() == Path(updates_module.__file__).with_name("updater.py").read_text()
-    assert json.loads((tmp_path / "data" / "update" / "updater.json").read_text())["updater_version"] == UPDATER_VERSION
+    assert json.loads((tmp_path / "status" / "updater.json").read_text())["updater_version"] == UPDATER_VERSION
     assert len(written) == 5 and restart is True
     dropin = (tmp_path / "units" / "hilait.service.d" / "hilait-transfers.conf").read_text()
     assert f"ReadWritePaths={tmp_path / 'hilait-transfers'}" in dropin
@@ -195,7 +166,7 @@ def test_installer_writes_units_and_marker(tmp_path):
         unit="hilait.service", python="/opt/hilait-venv/bin/python", user=user, data_dir=str(tmp_path / "data"),
         health_url="http://127.0.0.1:8765/health", transfer_dir=str(tmp_path / "hilait-transfers"),
         unit_dir=tmp_path / "units", lib_dir=tmp_path / "lib",
-        config_path=tmp_path / "etc" / "updater.json", systemctl=False)[1] is False
+        config_path=tmp_path / "etc" / "updater.json", status_dir=tmp_path / "status", systemctl=False)[1] is False
 
 
 def test_passkey_step_covers_updates():
@@ -259,3 +230,22 @@ def test_phone_session_navigation_is_wired():
     for marker in ("function renderOpenSessions()", "function machineSheet(profile)", "if (open) machineSheet(profile); else connect(profile.id)",
                    "'+ New session'", "if(narrow())"):
         assert marker.replace("'+ New session'", "+ New session") in script, marker
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid"), reason="POSIX only")
+def test_updater_never_writes_where_the_service_can_plant_links(tmp_path):
+    victim = tmp_path / "root-only.conf"
+    victim.write_text("untouched")
+    victim.chmod(0o600)
+    owner = victim.stat().st_uid
+    updater = updater_for(tmp_path, FakeSystem())
+    for name in (f".status.{os.getpid()}.tmp", "status.json"):
+        (tmp_path / "update" / name).symlink_to(victim)
+    assert updater.apply()["phase"] == "done"
+    assert victim.read_text() == "untouched" and victim.stat().st_uid == owner
+
+
+def test_only_1_0_and_later_are_published():
+    releases = json.loads((Path(__file__).resolve().parents[1] / "releases.json").read_text())["releases"]
+    assert releases and all(int(r["version"].split(".")[0]) >= 1 for r in releases)
+    assert releases[0]["version"] == __version__

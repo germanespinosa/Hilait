@@ -24,13 +24,15 @@ import time
 import urllib.request
 from pathlib import Path
 
-UPDATER_VERSION = 2
+UPDATER_VERSION = 3
 VERSION_PATTERN = re.compile(r"^\d{1,4}\.\d{1,4}\.\d{1,4}$")
 COMMIT_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 REQUEST_LIMIT = 4096
 DEFAULT_CONFIG = Path("/etc/hilait/updater.json")
 UNIT_DIR = Path("/etc/systemd/system")
 DROPIN_NAME = "hilait-transfers.conf"
+# Root writes progress here, never into the service's own folder: the service could plant links there.
+STATUS_DIR = Path("/var/lib/hilait-updater")
 
 
 def transfer_directory(config: dict) -> Path:
@@ -97,6 +99,7 @@ class Updater:
     def __init__(self, config: dict, run=subprocess.run, fetch=None, sleep=time.sleep) -> None:
         self.config = config
         self.update_dir = Path(config["data_dir"]) / "update"
+        self.status_dir = Path(config.get("status_dir") or STATUS_DIR)
         self.run = run
         self.fetch = fetch or self._fetch
         self.sleep = sleep
@@ -114,14 +117,16 @@ class Updater:
 
     def write_status(self, **changes) -> None:
         self.status.update(changes, updated=time.time())
-        path = self.update_dir / "status.json"
-        temporary = path.with_name(f".status.{os.getpid()}.tmp")
-        temporary.write_text(json.dumps(self.status, indent=2), encoding="utf-8")
-        owner = self.config.get("owner_uid")
-        if owner is not None and os.geteuid() == 0:
-            os.chown(temporary, owner, self.config.get("owner_gid", owner))
-        os.chmod(temporary, 0o600)
-        os.replace(temporary, path)
+        self.status_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+        temporary = self.status_dir / f".status.{os.getpid()}.tmp"
+        temporary.unlink(missing_ok=True)
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o640)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(self.status, handle, indent=2)
+            group = self.config.get("owner_gid")
+            if group is not None and os.geteuid() == 0:  # root keeps ownership; the service may only read
+                os.fchown(handle.fileno(), 0, group)
+        os.replace(temporary, self.status_dir / "status.json")
 
     def installed_version(self) -> str:
         result = self.run([self.config["python"], "-c", "import hilait; print(hilait.__version__)"],

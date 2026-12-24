@@ -1,15 +1,21 @@
-// Passkey (fingerprint) step-up for approvals, shared by the workspace and the
-// phone approval page. Each page routes its API calls through attach(), which
-// asks the server whether this approval needs a passkey and, if so, adds a
-// WebAuthn assertion bound to that exact action and target.
+// Passkeys, shared by the workspace and the phone approval page.
+// signIn() and add() also ask the passkey for its PRF value, which the server uses to unlock Hilait's data.
+// Each page routes its API calls through attach(), which asks the server whether the action needs a passkey
+// and, if so, adds a WebAuthn assertion bound to that exact action and target.
 (() => {
   const encode = buffer => btoa(String.fromCharCode(...new Uint8Array(buffer))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   const decode = value => Uint8Array.from(atob(value.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - value.length % 4) % 4)), c => c.charCodeAt(0));
   const id = value => decodeURIComponent(value);
 
   function stepFor(path, method, body) {
-    if (method !== 'POST') return null;
     let match;
+    if (path === '/api/passkeys/policy') return {action: 'passkey_policy', target: String(body?.policy || '')};
+    if (method !== 'POST') return null;
+    if (path === '/api/backup') return {action: 'backup_create', target: ''};
+    if (path === '/api/passkeys/invite') return {action: 'passkey_add', target: ''};
+    if ((match = path.match(/^\/api\/passkeys\/([^/]+)\/delete$/))) return {action: 'passkey_delete', target: id(match[1])};
+    // Moving a machine to another address would send its saved passwords there.
+    if (path === '/api/profiles') return body?.address_changed ? {action: 'connection_address', target: String(body.id)} : null;
     if ((match = path.match(/^\/api\/grants\/([^/]+)\/approve$/))) return {action: 'grant_approve', target: id(match[1])};
     if ((match = path.match(/^\/api\/sudo\/([^/]+)\/decide$/))) return body?.approved ? {action: 'sudo_approve', target: id(match[1])} : null;
     if (path === '/api/authorizations') return {action: 'authorization_create', target: `${body?.agent_id || ''}/${body?.profile_id || ''}/${body?.privilege || ''}`};
@@ -21,33 +27,39 @@
     return null;
   }
 
+  let lastPrf = '';
   function friendly(error) {
     if (error?.name === 'NotAllowedError') return new Error('The fingerprint check was cancelled or timed out.');
-    if (error?.name === 'SecurityError') return new Error('Passkeys work only at the Hilait address set in Settings → Security.');
+    if (error?.name === 'SecurityError') return new Error('This passkey belongs to another address. Open Hilait at the address where you created it.');
     if (error?.name === 'InvalidStateError') return new Error('This passkey is already registered.');
     return error instanceof Error ? error : new Error(String(error));
   }
 
   function supported() { return Boolean(window.PublicKeyCredential && window.isSecureContext && navigator.credentials); }
 
+  const UNSUPPORTED = 'This page cannot use passkeys. Open Hilait at a domain name with a trusted certificate, or at http://localhost on the server.';
+  // The PRF extension takes and returns raw bytes.
+  const extensions = options => options.extensions?.prf ? {extensions: {prf: {eval: {first: decode(options.extensions.prf.eval.first)}}}} : {};
+
   async function assert(options) {
-    if (!supported()) throw new Error('This page cannot use passkeys. Open Hilait at its HTTPS address (Settings → Security).');
+    if (!supported()) throw new Error(UNSUPPORTED);
     let credential;
     try {
-      credential = await navigator.credentials.get({publicKey: {...options, challenge: decode(options.challenge),
+      credential = await navigator.credentials.get({publicKey: {...options, ...extensions(options), challenge: decode(options.challenge),
         allowCredentials: options.allowCredentials.map(item => ({...item, id: decode(item.id)}))}});
     } catch (error) { throw friendly(error); }
-    const response = credential.response;
+    const response = credential.response, prf = credential.getClientExtensionResults?.().prf?.results?.first;
+    lastPrf = prf ? encode(prf) : '';
     return {id: credential.id, rawId: encode(credential.rawId), type: credential.type,
       response: {clientDataJSON: encode(response.clientDataJSON), authenticatorData: encode(response.authenticatorData),
         signature: encode(response.signature), userHandle: response.userHandle ? encode(response.userHandle) : null}};
   }
 
   async function create(options) {
-    if (!supported()) throw new Error('This page cannot use passkeys. Open Hilait at its HTTPS address.');
+    if (!supported()) throw new Error(UNSUPPORTED);
     let credential;
     try {
-      credential = await navigator.credentials.create({publicKey: {...options, challenge: decode(options.challenge),
+      credential = await navigator.credentials.create({publicKey: {...options, ...extensions(options), challenge: decode(options.challenge),
         user: {...options.user, id: decode(options.user.id)},
         excludeCredentials: options.excludeCredentials.map(item => ({...item, id: decode(item.id)}))}});
     } catch (error) { throw friendly(error); }
@@ -64,16 +76,20 @@
     return {...(body || {}), passkey: await assert(challenge.options)};
   }
 
-  // Sign in with a passkey instead of an authenticator code. Returns a session token.
+  // Sign in, and unlock Hilait if it restarted. Returns {session, unlocked}.
   async function signIn(call) {
     const options = await call('/api/auth/passkey/options', 'POST', {});
-    return (await call('/api/auth/passkey/verify', 'POST', {passkey: await assert(options)})).session;
+    const passkey = await assert(options), prf = lastPrf; lastPrf = '';
+    return call('/api/auth/passkey/verify', 'POST', {passkey, prf});
   }
 
-  // Show a passkey sign-in button only where it can work: passkeys exist and this page is at their address.
-  function offerSignIn(mode) {
-    return Boolean(mode?.passkey && mode.passkey_origin === location.origin && supported());
+  // Add a passkey with a one-time link token: create it, then use it once to prove it can unlock Hilait.
+  async function add(call, token, name, progress = () => {}) {
+    const credential = await create(await call('/api/auth/register/options', 'POST', {token, name}));
+    progress('Now confirm with the new passkey once more, to check that it can unlock Hilait.');
+    const passkey = await assert(await call('/api/auth/register', 'POST', {token, credential})), prf = lastPrf; lastPrf = '';
+    return call('/api/auth/register/finish', 'POST', {token, passkey, prf});
   }
 
-  window.HilaitPasskey = {attach, create, supported, signIn, offerSignIn};
+  window.HilaitPasskey = {attach, supported, signIn, add, UNSUPPORTED};
 })();

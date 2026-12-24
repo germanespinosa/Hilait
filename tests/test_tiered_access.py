@@ -11,10 +11,10 @@ PURPOSE = ("Inspect the machine and report its state without changing files, ser
            "settings, permissions, credentials, or any other resources.")
 
 
-def test_authorizations_state_only_exposes_current_access(tmp_path, activate_otp):
+def test_authorizations_state_only_exposes_current_access(tmp_path, unlock):
     app = create_app(tmp_path)
     runtime = app.state.runtime
-    activate_otp(runtime)
+    unlock(runtime)
     profile = {"id": "host", "name": "Host", "host": "localhost", "username": "viewer",
                "access_mode": "legacy", "credential_revisions": {"legacy": 0}}
     runtime.store.save_profiles([profile])
@@ -35,10 +35,10 @@ def test_authorizations_state_only_exposes_current_access(tmp_path, activate_otp
 
 
 @pytest.mark.asyncio
-async def test_making_elevated_authorization_permanent_requires_confirmation(tmp_path, activate_otp):
+async def test_making_elevated_authorization_permanent_requires_confirmation(tmp_path, unlock):
     app = create_app(tmp_path)
     runtime = app.state.runtime
-    headers = {"Authorization": "Bearer " + activate_otp(runtime)}
+    headers = {"Authorization": "Bearer " + unlock(runtime)}
     agent, _ = runtime.store.create_agent("Elevated extension agent")
     profile = {"id": "elevated-host", "name": "Elevated host", "host": "localhost", "port": 22,
                "username": "viewer", "platform": "unix", "access_mode": "tiered",
@@ -62,10 +62,10 @@ async def test_making_elevated_authorization_permanent_requires_confirmation(tmp
 
 
 @pytest.mark.asyncio
-async def test_authentication_methods_are_separate_and_switching_clears_old_secret(tmp_path, activate_otp, monkeypatch):
+async def test_authentication_methods_are_separate_and_switching_clears_old_secret(tmp_path, unlock, monkeypatch):
     app = create_app(tmp_path)
     runtime = app.state.runtime
-    headers = {"Authorization": "Bearer " + activate_otp(runtime)}
+    headers = {"Authorization": "Bearer " + unlock(runtime)}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
         initial = await client.post("/api/profiles", headers=headers, json={
             "name": "Host", "host": "localhost", "username": "viewer", "secret": "normal-password",
@@ -110,10 +110,10 @@ async def test_authentication_methods_are_separate_and_switching_clears_old_secr
 
 
 @pytest.mark.asyncio
-async def test_tiers_keep_credentials_permissions_and_authorizations_separate(tmp_path, activate_otp):
+async def test_tiers_keep_credentials_permissions_and_authorizations_separate(tmp_path, unlock):
     app = create_app(tmp_path)
     runtime = app.state.runtime
-    headers = {"Authorization": "Bearer " + activate_otp(runtime)}
+    headers = {"Authorization": "Bearer " + unlock(runtime)}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
         ordinary = await client.post("/api/profiles", headers=headers, json={
             "name": "Host", "host": "localhost", "username": "viewer", "access_mode": "tiered",
@@ -181,10 +181,10 @@ async def test_tiers_keep_credentials_permissions_and_authorizations_separate(tm
 
 
 @pytest.mark.asyncio
-async def test_legacy_profile_requires_opt_in_and_unprivileged_confirmation(tmp_path, activate_otp):
+async def test_legacy_profile_requires_opt_in_and_unprivileged_confirmation(tmp_path, unlock):
     app = create_app(tmp_path)
     runtime = app.state.runtime
-    headers = {"Authorization": "Bearer " + activate_otp(runtime)}
+    headers = {"Authorization": "Bearer " + unlock(runtime)}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
         created = await client.post("/api/profiles", headers=headers,
                                     json={"name": "Old", "host": "localhost", "username": "root"})
@@ -204,10 +204,10 @@ async def test_legacy_profile_requires_opt_in_and_unprivileged_confirmation(tmp_
 
 @pytest.mark.asyncio
 async def test_elevated_review_revokes_only_its_tier_unless_safety_cross_tier_enabled(
-        tmp_path, activate_otp, monkeypatch):
+        tmp_path, unlock, monkeypatch):
     app = create_app(tmp_path)
     runtime = app.state.runtime
-    headers = {"Authorization": "Bearer " + activate_otp(runtime)}
+    headers = {"Authorization": "Bearer " + unlock(runtime)}
     agent, _ = runtime.store.create_agent("Tier review agent")
     runtime.store.save_profiles([{
         "id": "host", "name": "Host", "host": "localhost", "port": 22,

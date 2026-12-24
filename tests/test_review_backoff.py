@@ -32,10 +32,10 @@ def provider(monkeypatch):
     return calls
 
 
-async def test_rejected_key_pauses_reviews_instead_of_hammering_the_provider(tmp_path, activate_otp, provider):
+async def test_rejected_key_pauses_reviews_instead_of_hammering_the_provider(tmp_path, unlock, provider):
     app = create_app(tmp_path)
     runtime = app.state.runtime
-    headers = {"Authorization": "Bearer " + activate_otp(runtime)}
+    headers = {"Authorization": "Bearer " + unlock(runtime)}
     _seed_sessions(runtime, 12)
     runtime.reviewer.save_settings({"provider": "openai", "model": "gpt-test", "api_key": "sk-bad", "mode": "automatic"})
     assert len(runtime.reviewer.pending()) == 12
@@ -59,8 +59,9 @@ async def test_rejected_key_pauses_reviews_instead_of_hammering_the_provider(tmp
         assert runtime.reviewer.automatic_status() is None and runtime.reviewer.provider_ready()
 
 
-def test_backoff_rules(tmp_path):
+def test_backoff_rules(tmp_path, unlock):
     runtime = create_app(tmp_path).state.runtime
+    unlock(runtime)
     reviewer = runtime.reviewer
     reviewer.save_settings({"provider": "openai", "model": "gpt-test", "api_key": "sk"})
     # Transient provider errors back off provider-wide with growing delays.

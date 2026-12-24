@@ -6,8 +6,8 @@ lives, and the invariants that changes must preserve. The user-facing
 behaviour is documented in [README.md](../README.md); credential handling is
 documented in [CREDENTIAL_SECURITY.md](CREDENTIAL_SECURITY.md).
 
-*Last reviewed for package version **0.1.72** (revoke reports a remaining
-authorization), 2026-12-24.* Update this file
+*Last reviewed for package version **1.0.0** (passkey-only sign-in, vault, backups),
+2026-12-24.* Update this file
 whenever a change alters the architecture, an API, a stored file, or an
 invariant listed below.
 
@@ -18,7 +18,8 @@ invariant listed below.
 Hilait is a **human-in-the-loop SSH workspace** written in Python (FastAPI +
 Paramiko) with a vanilla-JS browser UI. One server process:
 
-1. Holds all SSH credentials (encrypted at rest) for a set of saved machines.
+1. Holds all SSH credentials for a set of saved machines, encrypted with a key that only the
+   owner's passkeys can release. After every start it is **locked** until a passkey is used.
 2. Gives the human a browser workspace: xterm.js terminals, an SFTP file
    pane, settings, audit logs.
 3. Lets AI agents reach those machines **only** through a token-bound MCP
@@ -32,9 +33,6 @@ Paramiko) with a vanilla-JS browser UI. One server process:
    alerts to a phone via ntfy. Token-request links use `/#settings=agents`,
    which app.js opens after sign-in.
 
-It is the cross-platform successor of the Windows-only
-[HilaitWin](https://github.com/germanespinosa/HilaitWin).
-
 ---
 
 ## 2. Repository layout
@@ -42,8 +40,8 @@ It is the cross-platform successor of the Windows-only
 ```
 pyproject.toml            Package metadata (hatchling), deps, `hilait` console script, pytest config
 package.json / build.mjs  esbuild bundle of xterm.js + addons and JetBrains Mono fonts (Node only needed to rebuild)
-deploy/hilait.service     Hardened systemd unit (dedicated user, LoadCredential master key, sandboxing)
-docs/CREDENTIAL_SECURITY.md  Threat model, at-rest encryption table, Linux service migration
+deploy/hilait.service     Hardened systemd unit (dedicated user, sandboxing, no swap or core dumps)
+docs/CREDENTIAL_SECURITY.md  Threat model, at-rest encryption table, limits
 docs/CODEBASE.md          This file
 design/icon-concepts/     Logo explorations + generate.py (not shipped)
 licenses/, THIRD-PARTY-NOTICES.md  Bundled third-party licenses (force-included into the wheel)
@@ -51,22 +49,25 @@ licenses/, THIRD-PARTY-NOTICES.md  Bundled third-party licenses (force-included 
 
 src/hilait/
   __init__.py      __version__ (keep in sync with pyproject.toml)
-  cli.py           `hilait serve | mcp | otp reset`
+  cli.py           `hilait serve | mcp | updater`; serve prints the one-time setup link
   server.py        FastAPI app factory, Runtime wiring, all HTTP/WebSocket routes, agent tool dispatch, managed sudo
-  storage.py       Store (encrypted JSON files, master key, agents) and Audit (hash-chained encrypted records)
-  admin_auth.py    TOTP (RFC 6238) login, browser sessions, OTP seed lifecycle, rate limiting
+  storage.py       Store (files, data keys in memory, LockedError) and Audit (hash-chained encrypted records)
+  vault.py         vault.json: passkeys and data keys sealed to them (PRF -> X25519 -> AES-GCM); add, unlock, remove
+  encoding.py      b64url helpers
+  backup.py        Passphrase-encrypted backup file and restore, in memory only
+  admin_auth.py    In-memory browser sessions (12 h)
   keys.py          Parse/validate uploaded SSH private keys into Paramiko keys (in memory only); generate_keypair() for generated Ed25519 keys
   setup_scripts.py Setup scripts for generated keys (POSIX sh / PowerShell: new or existing account, sudo choice) and sha512_crypt
   sessions.py      SSH sessions (Paramiko PTY), host-key trust policy, output buffer, screen snapshots
   files.py         Audited SFTP operations and collision-safe copy/upload/download
   security.py      ASGI middleware: security headers (frame/sniff/referrer/permissions, HSTS over HTTPS) and 2 MiB body limit
-  passkeys.py      WebAuthn step-up for approvals: minimal CBOR/authData parsing, ES256/RS256/Ed25519 verification, policy
+  passkeys.py      WebAuthn: invitations, registration, sign-in, step-up checks, approval policy
   transfers.py     Hilait-managed server transfer folders (root setting, per agent/machine/tier folders, admin browse API)
   agents.py        Grants, tiers (legacy/normal/elevated), standing authorizations, idle timeout
   enrollment.py    Remote agent self-enrollment requests (claim-secret protected)
   mcp_server.py    stdio MCP bridge run on the agent's machine; forwards to /agent/{tool}. `register_agent_tools()` is shared with remote_mcp.py (its tools pass `locals()`; the wrapper drops the captured `call` key)
   remote_mcp.py    Hosted MCP endpoint at /mcp (stateless Streamable HTTP); agent bearer token per request; tools run in-process via run_agent_tool
-  updates.py       Settings → Updates: release list (releases.json on GitHub), guarded update requests, session hand-off, `hilait updater install`
+  updates.py       Settings → Updates: release list (releases.json on GitHub), guarded update requests, `hilait updater install`
   updater.py       Standalone stdlib root updater (copied to /usr/local/lib/hilait-updater): installs a release commit, adds the transfer-folder ReadWritePaths drop-in, refreshes itself from a newer shipped copy (UPDATER_VERSION), restarts, health-checks, rolls back
   review.py        LLM activity review: evidence building, prompts, provider streaming, result validation
   ntfy.py          ntfy push for pending approvals and low review scores
@@ -102,8 +103,8 @@ sub-packages.
  ┌──────────────────────── FastAPI app (server.create_app) ───────────────────────┐
  │ Runtime                                                                         │
  │  store  : Store          ── encrypted files in data dir                         │
- │  auth   : AdminAuth      ── admin token / OTP sessions                          │
- │  audit  : Audit          ── activity-records/<generation>/<shard>/<seq>.audit   │
+ │  auth   : AdminAuth      ── browser sessions (memory)                           │
+ │  audit  : Audit          ── activity-records/<shard>/<seq>.audit                │
  │  sessions: SessionManager ─ Paramiko SSHClient + PTY channel per session        │
  │  files  : FileService    ── SFTP over a session's client                        │
  │  transfers: TransferArea ── server-side transfer root and per-grant folders     │
@@ -111,6 +112,7 @@ sub-packages.
  │  enrollment: AgentEnrollment                                                    │
  │  ntfy   : NtfyNotifier   (agents.on_pending → ntfy.notify_pending)              │
  │  reviewer: Reviewer      ── LLM review                                          │
+ │  passkeys: Passkeys      ── vault, invitations, sign-in, step-up                │
  │  sudo_requests / sudo_consents (in-memory)                                      │
  │ Background tasks (lifespan): agents.idle_loop (5 s), automatic_reviews (30 s),  │
  │                              activity_retention (hourly)                        │
@@ -124,6 +126,14 @@ Key wiring facts:
 
 * `Runtime.__init__` builds every service from one `Store`. Tests construct
   `create_app(tmp_path)` or `Runtime(tmp_path)` directly.
+* **Locked and ready.** `Store` has no data key until `Passkeys.login` or the first
+  registration calls `Store.use_keys`. `Runtime.load_unlocked()` then opens the audit log and
+  enrollment requests and sets `runtime.ready`. Until then private reads raise `LockedError`
+  (HTTP 423, `code: "locked"`), agent tools are refused with an explanation, background tasks
+  skip, and `Audit.write` holds up to 500 events in memory. Every new admin or agent entry
+  point must go through `admin`/`admin_session` or `require_ready()`.
+* On startup with passkeys configured, `WebPush.notify_restarted()` asks for an unlock (retries
+  for about 20 minutes). It needs `push.json` in clear.
 * `AgentRuntime._notify(event)` is the single fan-out for UI events; every
   `/ws/events` socket registers an `asyncio.Queue` in
   `runtime.agents.notifications`. Event types include `request`, `access`,
@@ -134,7 +144,7 @@ Key wiring facts:
   moves its grant to `Closed`.
 * Blocking Paramiko and file I/O runs via `asyncio.to_thread`.
 * Errors map to HTTP codes through exception handlers: `KeyError→404`,
-  `ValueError→400`, `PermissionError→403`, `RateLimitError→429`,
+  `ValueError→400`, `PermissionError→403`, `LockedError→423`, `FileNotFoundError→404`,
   `HostKeyApprovalNeeded→409` (body carries host, fingerprint, previous),
   `SSHConnectionError→502` (`sessions._connection_problem`: unreachable, refused
   or rejected SSH login, worded with the machine name only, never host/user).
@@ -146,8 +156,8 @@ Key wiring facts:
 
 | Who | Credential | Checked by |
 | --- | --- | --- |
-| Human, before OTP | Admin token (random, encrypted in `admin.token`; printed on `serve`; `--open` passes it via `#token=` fragment) | `AdminAuth.valid` |
-| Human, OTP enabled | 6-digit TOTP or a registered passkey → 12 h in-memory session token (SHA-256 kept). Admin token is then **rejected** (403 `otp_required`). Sessions die on restart, except an update restart: `UpdateManager.save_handoff` writes the session hashes to `update-handoff.enc` (master key) and the next process restores them once if under 15 minutes old. 5 bad codes / 5 min → 429. Codes cannot be replayed (`last_step`). | `AdminAuth.verify_login/valid` |
+| Owner | A passkey (WebAuthn, user verification required) with a PRF value that opens the vault → 12 h session token; only its SHA-256 is kept, in memory. Nothing else signs in. | `Passkeys.login`, `AdminAuth.valid` |
+| Whoever holds an invitation | One-time token (15 min) that adds a passkey: `#setup=` from the server's output while nothing is configured, `#add=` created by the owner with a step-up check | `Passkeys._invited` |
 | Agent | 64-hex token; `agents.json` stores SHA-256 hash + encrypted copy | `Store.agent_for_token` |
 | Enrolling agent | Private `claim` secret returned once by `POST /api/agent-enrollment` | `AgentEnrollment.status` |
 
@@ -159,9 +169,16 @@ version did; see CREDENTIAL_SECURITY.md).
 `hilait serve` refuses non-loopback `--host`; network exposure is only via
 `--lan`, which binds `0.0.0.0` with the self-signed cert from `tls.py`.
 
-Many admin actions additionally require OTP to be **enabled** (not merely a
-valid session): saving profiles, approving/rejecting agent enrollment, and
-agent enrollment itself.
+**Step-up checks.** `passkeys.ALWAYS` actions ask for a passkey every time (updates, sudo password,
+adding/removing passkeys, approval policy, backups, moving a connection that has saved passwords).
+`APPROVALS` ask according to the policy (`off | elevated | all`, default `elevated`).
+
+**Registration** has three steps so that a passkey is saved only after it has been used once:
+`register/options` → `register` (checks the new credential, returns a sign-in request for it) →
+`register/finish` (checks the use and its PRF value, then `Vault.add`).
+
+**Sign-in challenges** are HMAC-signed and stateless; only used ones are remembered. Step-up and
+registration challenges are stored, single-use, and bound to session, action and target.
 
 ---
 
@@ -173,45 +190,40 @@ the process user with mode 0700; every secret file must be a regular,
 single-link, 0600 file (`_private_file` / `_private_directory`; POSIX checks
 skipped on Windows). Writes are atomic (temp file + fsync + `os.replace`).
 
-Master key: Fernet key from `HILAIT_MASTER_KEY_FILE`, else
-`$CREDENTIALS_DIRECTORY/master.key` (systemd), else `<data>/master.key`
-(auto-created). If an external key is configured, a leftover
-`<data>/master.key` is a hard error.
+Everything below is in `<data dir>/data`, except `update/`. "Encrypted" means `MultiFernet` with the
+data keys: the first encrypts, all decrypt.
 
-| File | Accessor | Encryption | Contents |
+| File | Accessor | Encrypted | Contents |
 | --- | --- | --- | --- |
-| `master.key` | Store init | — | Fernet master key (convenience mode only) |
-| `admin.token` | `Store.admin_token` | master | Admin recovery token (legacy plaintext auto-migrated) |
-| `admin-otp.json` | `read/write_secure` | master | `seed`, `last_step`, `pending_seed` |
-| `connections.json` | `Store.profiles()` | **OTP-seed key** | Saved machine profiles (see §6) |
-| `known-hosts.json` | `read/write` | OTP-seed key | `"[host]:port" → "SHA256:..."` |
-| `authorizations.json` | `read/write` | OTP-seed key | Standing agent↔machine authorizations |
-| `agents.json` | `read/write` | plaintext JSON (token encrypted inside) | Agent identities |
-| `agent-enrollment.json` | secure | master | Enrollment requests (pruned 24 h after decision) |
-| `ntfy.json` | secure | master | ntfy settings + token |
-| `review-settings.json` | `read/write` | plaintext JSON, `api_key` encrypted | Review provider/model/thresholds |
-| `reviews.enc`, `review-alerts.enc` | secure | master | Review results; per-grant alerted scores |
-| `review-revocations.json` | plaintext | — | Grant → `reviewed_utc` already acted on |
-| `activity-settings.json` | plaintext | — | Activity folder + `retention_days` |
-| `activity-records.current` | — | — | 32-hex active audit "generation" |
-| `activity-records/` (movable) | `Audit` | master | Audit records (see §9) |
-| `push.enc` | `WebPush` | master | VAPID private key (PKCS#8 PEM), device subscriptions (endpoint, p256dh, auth, name), per-grant review alert scores |
-| `passkeys.json` | `Passkeys` | master | Registered passkeys: id, name, alg, SPKI public key, sign count |
-| `passkey-settings.json` | `Passkeys` | master | `origin`, `rp_id`, `policy` (off/elevated/all) |
-| `transfer-settings.json` | `TransferArea` | plaintext | Optional transfer root override |
-| `update-handoff.enc` | `UpdateManager` | master | One-shot admin session hand-off across an update restart (15 min) |
-| `update/` | service + root updater | plaintext JSON | `request.json` (service → updater: id + version only), `status.json` (updater → service, chowned to the service user), `updater.json` (install marker) |
-| `lan.crt`, `lan.key` | `tls.py` | key PKCS#8-encrypted with HMAC(master, "Hilait LAN TLS private key v1") | LAN HTTPS identity |
+| `vault.json` | `Vault` | no | PRF salt; passkeys (`id, name, alg, public_key, origin, rp_id, sign_count, proof`) each with `devices`: sealed copies of the data keys |
+| `connections.json` | `Store.profiles()` | yes | Saved machine profiles (see §6) |
+| `known-hosts.json`, `authorizations.json` | `read/write` | yes | `"[host]:port" → "SHA256:..."`; standing authorizations |
+| `agents.json` | `read/write` | token only | Agent identities, token hash |
+| `agent-enrollment.enc` | `AgentEnrollment` | yes | Enrollment requests (pruned 24 h after decision) |
+| `passkey-settings.enc` | `Passkeys` | yes | Approval policy |
+| `ntfy.enc` | secure | yes | ntfy settings + token |
+| `review-settings.json` | `read/write` | `api_key` only | Review provider/model/thresholds |
+| `reviews.enc`, `review-alerts.enc`, `push-review-alerts.enc` | secure | yes | Review results; per-grant alerted scores |
+| `review-revocations.json`, `activity-settings.json`, `transfer-settings.json` | `read/write` | no | Ordinary settings |
+| `activity-records/` (movable), `activity-head` | `Audit` | yes | Audit records; newest sequence and hash (see §9) |
+| `push.json` | `WebPush` | no | VAPID private key, device subscriptions (needed while locked) |
+| `lan.crt`, `lan.key` | `tls.py` | no | LAN HTTPS identity (needed before sign-in) |
+| `<data dir>/update/request.json` | service → updater | no | Requested version and id only |
+| `/var/lib/hilait-updater/` | updater → service | no | Root-owned `status.json`, `updater.json`; the service only reads |
 
-`CONNECTION_FILES` (`connections`, `known-hosts`, `authorizations`) use a
-Fernet key = SHA-256("Hilait connection records v1\0" + OTP seed bytes).
-Consequences that must be preserved:
+`PRIVATE_FILES` are encrypted whichever accessor is used. `SECRET_FIELDS` of a profile are also
+encrypted on their own.
 
-* No connection data can be saved until OTP is configured.
-* First OTP setup migrates legacy plaintext connection files; **replacing
-  or disabling OTP, or `hilait otp reset`, discards them** (UI warns; all
-  sessions must be disconnected first).
-* Agent grants on profiles that disappear are revoked after key replacement.
+**Vault rules.** Removing a passkey adds a new data key and reseals all keys to the remaining
+passkeys' public keys; nothing is re-encrypted. `proof` is an HMAC over the entry with a data key:
+`Vault.genuine` refuses entries that were not added by Hilait. A signed-in passkey whose PRF value
+matches no sealed copy gets another one while unlocked (`add_device`, at most 8).
+
+**Backups** (`backup.py`): `MAGIC + salt + nonce + AES-256-GCM(gzip(JSON))`, key from scrypt
+(n=2^17, r=8, p=1). Secrets inside are decrypted, so the content must never be written or logged.
+`restore` works only while `is_fresh` (no connections, no agents), validates before writing, and
+keeps audit record numbers because reviews refer to them. When you add a stored file, decide
+whether it belongs in `SECURE_FILES`/`PLAIN_FILES` there.
 
 **Transfer root** (outside the data dir): saved setting, else
 `HILAIT_TRANSFER_DIR` (absolute), else `<data dir>-transfers` as a sibling
@@ -265,9 +277,8 @@ elevated}`.
   character-checked before interpolation; role = single | normal | elevated;
   normal never gets sudo) and audits `setup_script_downloaded`.
 * Typing the saved sudo password for the human: `GET /api/sessions/{id}/sudo-password`
-  returns `{available, reason}` or `{available, confirm, prompt}`; `POST` (step-up
-  action `sudo_password`, always elevated, or `{code}` when OTP is the
-  confirmation) writes the decrypted `sudo_secret` + newline through
+  returns `{available, reason}` or `{available, prompt}`; `POST` (step-up
+  action `sudo_password`) writes the decrypted `sudo_secret` + newline through
   `sessions.write(..., human=True)` and audits `sudo_password_typed`. Only
   sessions you opened yourself (`grant_id is None`, owner `You`) qualify, and only
   while `SessionManager.waiting_for_password` sees a `...password...:` prompt as
@@ -288,6 +299,8 @@ elevated}`.
   credentials/tier while affected sessions are open, bumps
   `credential_revisions` for changed tiers, and then revokes authorizations
   and grants that are no longer valid.
+* Changing host or port of a profile with saved passwords needs the step-up action
+  `connection_address` (the browser sends `address_changed` so passkey.js knows).
 * Sudo policy values: `per_request | per_connection | per_authorization |
   never` (the last means "use saved password without asking").
 
@@ -299,7 +312,7 @@ elevated}`.
 * Created by the admin (`POST /api/agents` → MCP config with
   `HILAIT_AGENT_TOKEN` env), **or** self-enrolled remotely:
   `request_agent_token(name, reason)` → `POST /api/agent-enrollment`
-  (requires OTP enabled; 20–1000-char reason; 5 req / 10 min per IP, 20
+  (requires Hilait unlocked; 20–1000-char reason; 5 req / 10 min per IP, 20
   pending max) → admin approves in Agent Access choosing visible machines →
   `agent_token_status()` retrieves the token with the claim and stores it
   locally. Requests expire after 10 minutes.
@@ -338,10 +351,10 @@ States: `Pending → Approved ⇄ Paused → {Denied, Expired, Revoked, Closed}`
    creates/updates a timed (≤8760 h) or permanent authorization. Elevated
    approval requires `elevated_confirmed: true`.
 5. Human controls: pause, takeover (sets `human_controlled`, pauses idle
-   timer), resume, revoke (closes session). Revoke keeps any standing
+   timer), resume (only from `Paused` with a session), revoke (closes session). Revoke keeps any standing
    authorization; its response carries `authorization` (`id`, `expires_utc`,
    `permanent`, or null) so app.js can offer to revoke that too.
-6. Agent finishes with `release_access(closeConnection=true)`.
+6. Agent finishes with `release_access`, which always closes the SSH session.
 7. `idle_loop` closes sessions idle longer than the profile timeout (no
    agent tool call; `owned(active=True)` refreshes `last_activity`). Agents
    see the timeout as `idleTimeoutMinutes` in `request_access`/`access_status`.
@@ -353,8 +366,7 @@ a `guard` after acquiring the session's file lock.
 ### Standing authorizations
 Records in `authorizations.json`: `id, agent_id, profile_id, connection,
 expires_utc | permanent, privilege, credential_revision, file_access,
-revoked`. (Records from ≤0.1.43 may still carry an ignored `local_folder`;
-it is dropped when the record's file access is updated.) `active_authorizations()` filters out revoked,
+revoked`. `active_authorizations()` filters out revoked,
 expired, agent-inactive, tier-disallowed, or credential-revision-stale
 entries. Revocation keeps the record (audit history).
 
@@ -372,12 +384,16 @@ loopback; `--ca-cert` / `HILAIT_CA_CERT` trusts a self-signed LAN cert. A
 403 "invalid or revoked" clears the cached token.
 
 ### Managed sudo (`server._sudo`)
-Disabled for `normal` grants and Windows. Pauses the grant, emits a
-`sudo_request` UI event, waits up to 600 s for `/api/sudo/{id}/decide`, then
-runs `/usr/bin/sudo -k -S -p '' /bin/sh -lc <quoted cmd>` on a **separate
-exec channel** feeding the password on stdin. Output is audited, appended to
-the visible terminal buffer, and returned (≤256 KiB). The password never
-reaches the agent. Consent caching is per grant or per authorization
+Disabled for `normal` grants and Windows. Sets `grant.waiting_for_sudo` (never `Paused`: finishing a
+request must not undo a pause or takeover), emits a `sudo_request` UI event, waits up to
+`SUDO_WAIT_SECONDS` for `/api/sudo/{id}/decide`, then re-checks that the grant is still `Approved`.
+Ending a grant cancels its waiting requests (`agents.on_ended`).
+
+`_sudo_exec` first runs the command with `sudo -k -n` and a random mark. If the mark appears, the
+command ran without a password and nothing was sent. Only otherwise does it run `sudo -k -S` with the
+password on stdin. Output (≤256 KiB kept) is audited, appended to the visible terminal, and returned.
+The command runs through the account's own login shell, so a hostile agent there can fake `sudo` and
+capture the password; this is documented, not solved. Consent caching is per grant or per authorization
 depending on `sudo_policy` (`runtime.sudo_consents`, in memory).
 
 ---
@@ -403,23 +419,24 @@ depending on `sudo_policy` (`runtime.sudo_consents`, in memory).
   file; `overwrite=true` at offset 0 creates the file or replaces (truncates) its
   whole content; `overwrite=true` at a later offset continues a chunked write into
   an existing file. Copies never overwrite, refuse
-  symlinks, cap depth at 64, and write via `.part` temp + rename.
+  symlinks, cap depth at 64, and write via `.part` temp + rename. Names listed by a remote
+  server go through `child_name()` before they are joined to a path.
 * Cross-tier remote copies by agents are refused.
 
 ---
 
 ## 9. Audit log (`storage.Audit`)
 
-* Each record `{sequence, utc, kind, context, data, previous}` is
-  JSON → Fernet(master) → base64, stored as one file
-  `<activity dir>/<generation>/<(seq-1)//1000 :08d>/<seq :016d>.audit`.
-  `previous` = SHA-256 of the prior file's bytes (hash chain). Writes use a
-  temp file + `os.link` (no overwrite) + directory fsync.
-* `generation` (32 hex, in `activity-records.current`) lets
-  `delete_session` and retention `prune` rewrite the whole chain into a new
-  generation and atomically switch; orphan generations are removed at
-  startup. Legacy single-file `activity.audit` is migrated and removed only
-  after validation.
+* Each record `{sequence, utc, kind, context, data, previous}` is JSON → Fernet → base64, stored as
+  `<activity dir>/<(seq-1)//1000 :08d>/<seq :016d>.audit`. `previous` = SHA-256 of the prior
+  record's original bytes. Writes use a temp file + `os.link` (no overwrite) + directory fsync.
+* Deleting (`delete_session`, `prune`) replaces a record in place with a marker
+  `{sequence, deleted, hash, previous}`, so the chain and all other records stay as they are. The log
+  records which session was deleted.
+* `activity-head` names the newest record, so a cut-off end is noticed. `open()` never fails on damage:
+  problems go to `Audit.problems` (shown in the logs dialog) and are logged once as `activity_log_damaged`.
+  `records()` is strict and raises instead.
+* Opening decrypts every record, so unlocking takes longer as the log grows (roughly 0.04 ms each).
 * In-memory indexes (`_grants`, `_summaries`, `_grant_last`, `_hashes`) make
   `session(grant_id)` and log summaries cheap; `session()` re-verifies each
   record's hash and links.
@@ -428,7 +445,9 @@ depending on `sudo_policy` (`runtime.sudo_consents`, in memory).
   data dir. Retention: `None` (forever) or 1–3650 days; deletes only whole
   sessions whose last activity is older, never active or under-review ones,
   plus old non-session records; also prunes review files.
-* Common `kind`s: `session_opened/closed/error`, `terminal_output`,
+* Common `kind`s: `signed_in`, `sign_in_failed`, `unlocked`, `passkey_*`, `connection_added/changed/deleted`,
+  `host_key_trusted`, `agent_created/revoked/deleted/permissions_changed`, `*_settings_changed`,
+  `backup_created/restored`, `session_opened/closed/error`, `terminal_output`,
   `terminal_input_sent`, `human_terminal_input`, `file_request/result/error`,
   `copy_completed`, `access_requested`, `access_state_changed`,
   `sudo_requested/output`, `automatic_approval_*`, `agent_token_*`,
@@ -481,12 +500,11 @@ depending on `sudo_policy` (`runtime.sudo_consents`, in memory).
 ## 11. HTTP API summary
 
 Public: `GET /`, `GET /approve/{grant_id}`, `GET /health`,
-`GET /.well-known/hilait`, `GET /api/auth/mode`, `POST /api/auth/verify`,
+`GET /.well-known/hilait`, `GET /api/auth/mode` (`configured, locked, origins`),
 `POST /api/agent-enrollment`, `POST /api/agent-enrollment/{id}/status`,
 `/static/*`.
 
-Admin (Bearer session): `/api/otp` (+ `setup`, `confirm`, `cancel`,
-`disable`), `/api/notifications/ntfy` (+ `test`), `GET /api/state`,
+Admin (Bearer session): `/api/notifications/ntfy` (+ `test`), `GET /api/state`,
 `/api/agent-enrollment/{id}/approve|reject`, `POST /api/profiles`,
 `POST /api/profiles/order`, `DELETE /api/profiles/{id}`,
 `POST /api/hosts/trust`, `POST|DELETE /api/sessions[/{id}]`,
@@ -501,20 +519,21 @@ Admin (Bearer session): `/api/otp` (+ `setup`, `confirm`, `cancel`,
 transfer root), `POST /api/review/settings|models|{id}`,
 `POST /api/review-all`, `POST /api/sudo/{id}/decide`,
 `GET /api/update[?refresh=true]` (current, releases with notes/newer/current flags, updater state, status,
-`confirm` = passkey|code|none, open sessions/grants), `GET /api/update/status`, `POST /api/update {version,
-code|passkey}` (validated before the confirmation is spent; step-up action `hilait_update`, always elevated).
+open sessions/grants), `GET /api/update/status`, `POST /api/update {version,
+passkey}` (validated before the check is spent).
 `GET /health` returns `{status, version}` so the browser can see the new version answer.
 
-Public passkey sign-in: `POST /api/auth/passkey/options`,
-`POST /api/auth/passkey/verify` `{passkey}` → `{session}` (via
-`AdminAuth.passkey_session`, intentionally exempt from the code lockout),
-`POST /api/auth/logout`. `GET /api/auth/mode` also
-returns `passkey` and `passkey_origin`.
+Sign-in (public): `POST /api/auth/passkey/options`, `POST /api/auth/passkey/verify` `{passkey, prf}` →
+`{session, unlocked}`, `POST /api/auth/logout`. With an invitation token:
+`POST /api/auth/register/options` `{token, name}`, `/register` `{token, credential}`,
+`/register/finish` `{token, passkey, prf}` → `{session}`.
 
-Passkeys: `GET /api/passkeys`, `PUT /api/passkeys/settings` (OTP code),
-`POST /api/passkeys/register/options` (OTP code), `POST /api/passkeys/register`,
-`POST /api/passkeys/{id}/delete` (OTP code), `POST /api/passkeys/challenge`
-`{action, target}` → `{required, options}`.
+Passkeys: `GET /api/passkeys`, `PUT /api/passkeys/policy`, `POST /api/passkeys/invite`,
+`POST /api/passkeys/{id}/delete`, `POST /api/passkeys/challenge` `{action, target}` → `{required, options}`.
+Requests that need a check carry its answer as `passkey`.
+
+Backups: `POST /api/backup` `{passphrase, activity, passkey}` → file; `POST /api/backup/restore` with a
+raw body: one JSON line `{passphrase}`, then the file.
 
 Browser notifications: `GET /api/push` (VAPID public key, devices without
 endpoints/keys), `POST /api/push/devices` (subscription JSON + name; endpoint
@@ -534,10 +553,10 @@ http), bridge (stdio JSON with --server)}` built from the request's address.
 
 WebSockets: `/ws/events` (state snapshot then events), `/ws/terminal/{id}`
 (client → `input` {base64|text}, `resize` {columns, rows},
-`screen_response`; server → `output` {base64}, `screen_request`, `closed`).
+`screen_response`; server → `output` {base64}, `reset` (the full buffer follows; sent when a slow browser fell behind), `screen_request`, `closed`).
 
 `GET /api/state` returns `profiles, sessions, agents, tokenRequests, grants,
-authorizations, reviewSettings, sudoRequests, otpEnabled` — the UI's main
+authorizations, reviewSettings, sudoRequests, passkeys, activityProblems, canRestore` — the UI's main
 model.
 
 ---
@@ -580,7 +599,7 @@ model.
 * `terminal-entry.js` is the only bundled source (xterm 6 + fit, search,
   unicode11, unicode-graphemes). After editing it run `npm ci && npm run
   build` and commit `static/vendor/xterm.js` and fonts.
-* `approve.*` is the standalone phone approval page (OTP sign-in, full
+* `approve.*` is the standalone phone approval page (passkey sign-in, full
   purpose, duration, elevated confirmation).
 * The connection dialog (`profileDialog`) hides Unix-only fields for
   Windows connections in `updateTier` (account setup forced to single account,
@@ -597,6 +616,8 @@ model.
 * Settings → Updates (`updateSettings`) pages release notes `RELEASE_PAGE` (10)
   at a time; the version picker keeps every release (Recent / Older groups) and
   choosing one jumps to its page.
+* `showSignIn()` covers sign-in, unlocking and "not set up yet"; `showSetup(token, first)` adds a passkey from
+  a `#setup=`/`#add=` link. `backupSettings()` shows restore on a fresh install, otherwise create.
 * Settings → File transfers (`transferSettings` in app.js) browses the
   transfer root with breadcrumbs, uploads/downloads/deletes items, and edits
   the root folder.
@@ -613,14 +634,16 @@ python -m venv .venv && . .venv/bin/activate
 python -m pip install -e '.[test]'
 python -m pytest -q
 npm ci && npm run build      # only when terminal-entry.js / xterm deps change
-hilait serve --open          # local run on http://127.0.0.1:8765
+hilait serve --open          # local run on http://localhost:8765 (passkeys refuse 127.0.0.1)
 ```
 
 * Tests use temporary data dirs and a loopback asyncssh server
-  (`tests/ssh_fixture.py`); `conftest.activate_otp` enables OTP on a runtime.
+  (`tests/ssh_fixture.py`); the `unlock` fixture sets up a passkey
+  (`tests/soft_authenticator.py`, a software authenticator with PRF) and returns a session.
   Main suites: `test_integration` (SSH, host trust, SFTP, agent scope),
   `test_tiered_access`, `test_transfers`, `test_review`, `test_storage`,
-  `test_security_storage`, `test_admin_auth`, `test_agent_enrollment`,
+  `test_passkeys` (setup, unlocking, vault), `test_hardening` (one test per problem found before 1.0),
+  `test_backup`, `test_agent_enrollment`,
   `test_ntfy`, `test_lan`, `test_mcp`, `test_build_info`,
   `test_profile_shell`, `test_pending_requests`, `test_push`, `test_sudo_password`, `test_generated_keys` (runs the Unix setup script for real when root), `test_reachability`, `test_uploaded_keys` (fixture accepts an optional
   authorized_keys path for key login).
@@ -634,15 +657,16 @@ hilait serve --open          # local run on http://127.0.0.1:8765
 * Tests that create directories Hilait will validate must create them with
   `mode=0o700`; otherwise the POSIX privacy check fires first on runners with
   the usual 022 umask (this broke CI after `d008b57`, fixed in the next commit).
-* `docs/CREDENTIAL_SECURITY.md` says it describes 0.1.28; the content still
-  applies but the version note is stale.
+* A hostile agent can capture the saved sudo password in an account it controls (see §7).
+* Releases are not signed, and the updater installs the newest matching dependencies from PyPI.
+* The audit log is decrypted completely on unlock, and deletion markers are never removed.
 
 ---
 
 ## 14. Invariants to preserve when changing code
 
 1. Agents never receive hostnames, usernames, passwords, passphrases, sudo
-   passwords, private keys, or the admin token. Uploaded private keys are
+   passwords, or private keys. Uploaded private keys are
    never returned to the browser either and never touch disk unencrypted. `public_profile(agent=True)` is the only
    profile view agents get.
 2. Credentials are sent over SSH only after the host-key fingerprint matches
@@ -657,31 +681,31 @@ hilait serve --open          # local run on http://127.0.0.1:8765
    operational tools pass through `AgentRuntime.owned(...)`.
 7. Secret files are written atomically, mode 0600, and refused if symlinked
    or shared; the data dir must be 0700.
-8. Admin tokens never appear in URLs except the one-time `#token=` fragment
-   used by `--open` (fragments are not sent to the server).
-9. Connection data is encrypted with the OTP-seed key; replacing the seed
-   destroys it by design.
+8. Session tokens never appear in URLs. Invitation tokens appear only in the fragment (`#setup=`, `#add=`),
+   which browsers do not send to the server.
+9. The data key is never written to disk, logged, or returned; there is no way in without a passkey and no
+   recovery. Do not add one. A backup is the only other form of the data, and only under its passphrase.
 10. The browser UI loads nothing from third-party origins.
 11. Server-side transfer locations are chosen by Hilait, never by an agent
     or a typed approval field, and are separate per agent × machine × tier
     (so they cannot bridge tiers that `copy` keeps apart).
 12. Actions that grant or widen access go through `require_passkey()` in
     server.py (grant approve, sudo approve, authorization create/extend,
-    file-access widening, agent token approve). The browser side is
+    file-access widening, agent token approve). So do the `ALWAYS` actions. The browser side is
     automatic: `api()` in app.js/approve.js routes through
     `HilaitPasskey.attach()`, whose `stepFor()` must list every such
     endpoint. Narrowing actions (reject, pause, revoke) never require one.
 13. Every HTTP response passes through `SecurityMiddleware`; JSON bodies over
-    2 MiB are refused (only `/api/transfers/file` streams). The page CSPs stay
+    2 MiB are refused (only `/api/transfers/file` and `/api/backup/restore` stream). The page CSPs stay
     `'self'`-only, including `connect-src`.
 14. In-app updates: the service only writes a version number to `update/request.json`; the root updater builds the
     download URL from its own config (fixed repo, `archive/<commit>.zip`) using the commit recorded for that version in
-    `releases.json` on GitHub; it accepts only versions listed there. Never let the service pass URLs, paths or commands to the updater. The transfer-folder drop-in uses only the root-owned `transfer_dir` in `/etc/hilait/updater.json` (from the unit at install time), never `transfer-settings.json`, which the service can write. Bump `UPDATER_VERSION` whenever updater.py changes: installed updaters replace themselves only with a higher version.
+    `releases.json` on GitHub; it accepts only versions listed there. Never let the service pass URLs, paths or commands to the updater. The transfer-folder drop-in uses only the root-owned `transfer_dir` in `/etc/hilait/updater.json` (from the unit at install time), never `transfer-settings.json`, which the service can write. The updater runs as root and must never write into a folder the service controls. Bump `UPDATER_VERSION` whenever updater.py changes: installed updaters replace themselves only with a higher version.
 15. Web Push only ever posts to subscription endpoints on the push-service
     allowlist in `push.endpoint_allowed` (HTTPS, port 443, known hosts), so the
     subscription API cannot turn Hilait into a request proxy; payloads are always
-    encrypted per device and carry no secrets.
+    encrypted per device and carry no secrets. The restart notice names nothing.
 16. The saved sudo password is typed only into the human's own sessions (never a
     grant's session, so agents still go through `request_sudo` approval), only at
-    a visible password prompt, only after a passkey/code check, and is never sent
+    a visible password prompt, only after a passkey check, and is never sent
     to the browser or written to the audit log in clear.

@@ -12,6 +12,7 @@ import pytest
 from hilait.agents import login_profile
 from hilait.keys import load_private_key
 from hilait.server import create_app
+from soft_authenticator import confirmed
 from hilait.setup_scripts import sha512_crypt, unix_script
 
 
@@ -31,10 +32,10 @@ async def save(client, headers, payload):
     return response.json()
 
 
-async def test_generate_store_keep_and_replace(tmp_path, activate_otp):
+async def test_generate_store_keep_and_replace(tmp_path, unlock):
     app = create_app(tmp_path)
     runtime = app.state.runtime
-    headers = {"Authorization": "Bearer " + activate_otp(runtime)}
+    headers = {"Authorization": "Bearer " + unlock(runtime)}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
         profile = await save(client, headers, base())
         info = profile["private_key_info"]
@@ -67,10 +68,10 @@ async def test_generate_store_keep_and_replace(tmp_path, activate_otp):
         assert runtime.store.profile(typed["id"])["setup_password_hash"] is None
 
 
-async def test_roles_and_platforms(tmp_path, activate_otp):
+async def test_roles_and_platforms(tmp_path, unlock):
     app = create_app(tmp_path)
     runtime = app.state.runtime
-    headers = {"Authorization": "Bearer " + activate_otp(runtime)}
+    headers = {"Authorization": "Bearer " + unlock(runtime)}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
         tiered = await save(client, headers, base(access_mode="tiered", normal_unprivileged_confirmed=True,
                                                   elevated_username="hilait-admin", elevated_auth_method="key",
@@ -111,10 +112,10 @@ def test_script_values_are_checked():
             unix_script(**{**good, **bad})
 
 
-async def test_generated_key_logs_in_over_ssh(tmp_path, activate_otp):
+async def test_generated_key_logs_in_over_ssh(tmp_path, unlock):
     app = create_app(tmp_path / "data")
     runtime = app.state.runtime
-    headers = {"Authorization": "Bearer " + activate_otp(runtime)}
+    headers = {"Authorization": "Bearer " + unlock(runtime)}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
         profile = await save(client, headers, base(username="harbor-test"))
         authorized = tmp_path / "authorized_keys"
@@ -123,7 +124,10 @@ async def test_generated_key_logs_in_over_ssh(tmp_path, activate_otp):
                                                         str(tmp_path / "remote"), str(authorized), stdout=asyncio.subprocess.PIPE)
         port = int((await asyncio.wait_for(process.stdout.readline(), 15)).decode())
         try:
-            await save(client, headers, {**base(username="harbor-test", port=port), "id": profile["id"]})
+            moved = {**base(username="harbor-test", port=port), "id": profile["id"]}
+            assert (await client.post("/api/profiles", headers=headers, json=moved)).status_code == 403
+            await save(client, headers, {**moved, **await confirmed(client, headers, runtime.authenticator,
+                                                                    "connection_address", profile["id"])})
             first = await client.post("/api/sessions", headers=headers, json={"profile": profile["id"]})
             assert first.status_code == 409
             await client.post("/api/hosts/trust", headers=headers, json={"host": first.json()["host"], "fingerprint": first.json()["fingerprint"]})
@@ -135,7 +139,7 @@ async def test_generated_key_logs_in_over_ssh(tmp_path, activate_otp):
             await asyncio.wait_for(process.wait(), 10)
 
 
-root_only = pytest.mark.skipif(os.geteuid() != 0 or not shutil.which("useradd") or not shutil.which("visudo")
+root_only = pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0 or not shutil.which("useradd") or not shutil.which("visudo")
                                or not shutil.which("sudo"), reason="runs the setup script for real: needs root, useradd, visudo, sudo")
 
 

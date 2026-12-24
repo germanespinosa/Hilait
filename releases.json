@@ -4,6 +4,7 @@
     {
       "version": "1.0.1",
       "date": "2026-12-24",
+      "commit": "57775603162a6a389015fb9cbba3a9ddf8e4cc6c",
       "notes": [
         "Connecting an agent now has a tab for each client, with the exact command or configuration to copy: Claude Code, Codex, Antigravity, Cursor, OpenClaw, Hermes, Gemini CLI, VS Code & Copilot, and other MCP clients."
       ]

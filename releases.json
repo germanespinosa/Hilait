@@ -4,6 +4,7 @@
     {
       "version": "1.0.2",
       "date": "2026-12-24",
+      "commit": "a53904d771bafff030557aeb52bff04f6614a7d7",
       "notes": [
         "A new agent can ask for its own token: give it only your Hilait address ending in /mcp. It tells you a six-digit code, and you type that code in Settings → Agent Access to approve it, so you know which agent you are letting in.",
         "Approving a new agent's token request now always asks for your passkey."

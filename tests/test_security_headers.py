@@ -1,6 +1,8 @@
+from pathlib import Path
 import httpx
 
 from hilait.security import MAX_BODY_BYTES
+import hilait.server as server_module
 from hilait.server import create_app
 
 
@@ -40,3 +42,9 @@ async def test_security_headers_and_body_limits(tmp_path, unlock):
                                 content=b"y" * (MAX_BODY_BYTES + 1024))
         assert big.status_code == 200, big.text
         assert big.json()["size"] == MAX_BODY_BYTES + 1024
+
+
+def test_both_pages_load_the_password_eye():
+    static = Path(server_module.__file__).parent / "static"
+    for page in ("index.html", "approve.html"):
+        assert '<script src="/static/reveal.js?v={{VERSION}}"></script>' in (static / page).read_text(encoding="utf-8")

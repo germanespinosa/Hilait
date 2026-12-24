@@ -122,3 +122,12 @@
 .theme-toggle .theme-moon { display: none; }
 :root[data-theme="light"] .theme-toggle .theme-sun { display: none; }
 :root[data-theme="light"] .theme-toggle .theme-moon { display: initial; }
+
+/* The eye button in password boxes (reveal.js), on every page. */
+.reveal { position: relative; display: block; margin-top: 6px; }
+label .reveal > input { margin-top: 0; padding-right: 44px; }
+.reveal > button { position: absolute; top: 0; right: 0; width: 42px; min-width: 42px; height: 100%; min-height: 0; padding: 0; display: grid; place-items: center; color: var(--muted); background: transparent; border: 0; cursor: pointer; }
+.reveal > button:hover { color: var(--text); background: transparent; }
+.reveal svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.reveal > button[aria-pressed="false"] .reveal-slash { display: none; }
+.reveal input::-ms-reveal { display: none; }

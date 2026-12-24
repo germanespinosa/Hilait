@@ -6,7 +6,7 @@ lives, and the invariants that changes must preserve. The user-facing
 behaviour is documented in [README.md](../README.md); credential handling is
 documented in [CREDENTIAL_SECURITY.md](CREDENTIAL_SECURITY.md).
 
-*Last reviewed for package version **1.0.4** (passkey-only sign-in, vault, backups),
+*Last reviewed for package version **1.0.5** (passkey-only sign-in, vault, backups),
 2026-12-24.* Update this file
 whenever a change alters the architecture, an API, a stored file, or an
 invariant listed below.
@@ -82,6 +82,7 @@ src/hilait/
     terminal-entry.js  Source for vendor/xterm.js bundle; exposes window.HilaitTerminal(+Appearance)
     terminal.css   Terminal pane styling
     passkey.js     Shared WebAuthn helper: maps approval API calls to step-up actions, runs navigator.credentials
+    reveal.js      Eye button for every password box on both pages (a MutationObserver finds new ones); shows typed text only
     approve.html/.js/.css  Mobile approval page opened from ntfy links (/approve/{grant_id})
     vendor/        Built xterm.js + xterm.css (committed; rebuilt with `npm run build`)
     fonts/         JetBrains Mono woff2 subsets (copied by build.mjs)

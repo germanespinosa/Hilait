@@ -2,6 +2,13 @@
   "repo": "germanespinosa/Hilait",
   "releases": [
     {
+      "version": "1.0.5",
+      "date": "2026-12-24",
+      "notes": [
+        "Every password box has an eye button that shows what you typed."
+      ]
+    },
+    {
       "version": "1.0.4",
       "date": "2026-12-24",
       "commit": "081b92d0338b7d22ac3fe2a8284aea463dd3d7a0",

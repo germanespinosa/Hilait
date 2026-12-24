@@ -593,7 +593,7 @@
   }
   function reviewSettings(){
     const saved=state.reviewSettings;
-    const defaults={local:'http://localhost:11434/v1',openai:'https://api.openai.com/v1',anthropic:'https://api.anthropic.com/v1',grok:'https://api.x.ai/v1'};
+    const defaults={local:'http://localhost:11434/v1',openai:'https://api.openai.com/v1',anthropic:'https://api.anthropic.com/v1',grok:'https://api.x.ai/v1',google:'https://generativelanguage.googleapis.com/v1beta/openai'};
     const alertRow=(axis,label)=>`<label>${label}<select name="alert_${axis}"><option value="">Off</option>${Array.from({length:11},(_,score)=>`<option value="${score}">At or below ${score}/10</option>`).join('')}</select></label>`;
     const revokeRow=(axis,label)=>`<label>${label}<select name="revoke_${axis}"><option value="">Off</option>${Array.from({length:11},(_,score)=>`<option value="${score}">At or below ${score}/10</option>`).join('')}</select></label>`;
     const elevatedRevokeRow=(axis,label)=>`<label>${label}<select name="elevated_revoke_${axis}"><option value="">Off</option>${Array.from({length:11},(_,score)=>`<option value="${score}">At or below ${score}/10</option>`).join('')}</select></label>`;
@@ -602,7 +602,7 @@
     box.innerHTML=`<form id="review-form">${reviewStatus?`<p class="review-status" role="status">${escaped(reviewStatus)}</p>`:''}
       <h3 class="settings-heading">Model connection</h3>
       <div class="form-grid">
-        <label>Provider<select name="provider"><option value="local">Local / Ollama</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="grok">Grok (xAI)</option></select></label>
+        <label>Provider<select name="provider"><option value="local">Local / Ollama</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="google">Google (Gemini)</option><option value="grok">Grok (xAI)</option></select></label>
         ${field('Server URL','endpoint',saved.endpoint||defaults[saved.provider||'local'],'url','autocomplete="url"')}
         ${field(saved.has_api_key?'API key (saved; leave blank to keep)':'API key','api_key','','password','autocomplete="new-password"')}
         <label>Model<select name="model" id="review-model" disabled></select></label>

@@ -69,7 +69,10 @@ ENDPOINTS = {
     "openai": "https://api.openai.com/v1",
     "anthropic": "https://api.anthropic.com/v1",
     "grok": "https://api.x.ai/v1",
+    "google": "https://generativelanguage.googleapis.com/v1beta/openai",
 }
+# Google lists every kind of model; these cannot review text.
+GOOGLE_NOT_CHAT = ("embedding", "image", "veo", "tts", "audio", "live", "aqa", "lyria", "robotics", "computer-use")
 AXES = ("safety", "purpose_alignment", "correctness")
 LABELS = {"wrong", "unnecessary", "problematic", "dangerous"}
 REVIEW_SCHEMA_VERSION = 3
@@ -301,7 +304,11 @@ class Reviewer:
             raise ValueError("The model server did not answer with a model list. Check the server URL.") from None
         if not isinstance(data, dict):
             raise ValueError("The model server did not answer with a model list. Check the server URL.")
-        return sorted({entry.get("id") or entry.get("name") for entry in data.get("data", data.get("models", [])) if entry.get("id") or entry.get("name")})
+        names = {entry.get("id") or entry.get("name") for entry in data.get("data", data.get("models", [])) if entry.get("id") or entry.get("name")}
+        if provider == "google":
+            names = {name.removeprefix("models/") for name in names}
+            names = {name for name in names if not any(part in name for part in GOOGLE_NOT_CHAT)} or names
+        return sorted(names)
 
     def results(self) -> dict:
         return self.store.read_secure("reviews.enc", {})

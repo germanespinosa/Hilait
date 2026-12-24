@@ -305,6 +305,7 @@ async def test_permanent_authorization_and_low_score_revocation(tmp_path, monkey
     ("local", "http://localhost:11434/api", "/api/chat", {"message": {"content": "ANSWER"}}),
     ("openai", "https://api.openai.com/v1", "/v1/chat/completions", {"choices": [{"delta": {"content": "ANSWER"}}]}),
     ("grok", "https://api.x.ai/v1", "/v1/chat/completions", {"choices": [{"delta": {"content": "ANSWER"}}]}),
+    ("google", "", "/v1beta/openai/chat/completions", {"choices": [{"delta": {"content": "ANSWER"}}]}),
     ("anthropic", "https://api.anthropic.com/v1", "/v1/messages",
      {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "ANSWER"}}),
 ])
@@ -430,6 +431,17 @@ _REAL_CLIENT = httpx.AsyncClient
 def _mock(monkeypatch, handler):
     monkeypatch.setattr(review_module.httpx, "AsyncClient",
                         lambda **kwargs: _REAL_CLIENT(transport=httpx.MockTransport(handler), **kwargs))
+
+
+async def test_google_lists_only_models_that_can_review(tmp_path, monkeypatch):
+    reviewer = Reviewer(*recorded_session(tmp_path))
+
+    def handler(request):
+        assert str(request.url) == GEMINI + "/models" and request.headers["authorization"] == "Bearer gemini-key"
+        return httpx.Response(200, json={"data": [{"id": "models/" + name} for name in (
+            "gemini-pro", "gemini-flash", "gemini-embedding-001", "gemini-flash-image", "veo-3", "gemini-flash-tts")]})
+    _mock(monkeypatch, handler)
+    assert await reviewer.models("", "gemini-key", "google") == ["gemini-flash", "gemini-pro"]
 
 
 @pytest.mark.asyncio

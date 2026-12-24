@@ -2,6 +2,13 @@
   "repo": "germanespinosa/Hilait",
   "releases": [
     {
+      "version": "1.0.6",
+      "date": "2026-12-24",
+      "notes": [
+        "Activity reviews can use Google (Gemini): choose it in Settings → Activity review and enter a Gemini API key from Google AI Studio."
+      ]
+    },
+    {
       "version": "1.0.5",
       "date": "2026-12-24",
       "commit": "dfd2ddb30f73bee2b7ec39ca011e5ecc3a19ec95",

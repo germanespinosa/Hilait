@@ -6,7 +6,7 @@ lives, and the invariants that changes must preserve. The user-facing
 behaviour is documented in [README.md](../README.md); credential handling is
 documented in [CREDENTIAL_SECURITY.md](CREDENTIAL_SECURITY.md).
 
-*Last reviewed for package version **1.0.5** (passkey-only sign-in, vault, backups),
+*Last reviewed for package version **1.0.6** (passkey-only sign-in, vault, backups),
 2026-12-24.* Update this file
 whenever a change alters the architecture, an API, a stored file, or an
 invariant listed below.
@@ -480,8 +480,8 @@ depending on `sudo_policy` (`runtime.sudo_consents`, in memory).
   endpoint ends in `/api` or is `:11434` without `/v1`), `openai`,
   `anthropic` (`/messages`, `x-api-key`, `anthropic-version: 2023-06-01`),
   `grok` (model list at `/language-models`). Hosted providers must be HTTPS.
-  Any OpenAI-compatible HTTPS service works as `openai` with its server URL
-  (tested shape: Gemini at `generativelanguage.googleapis.com/v1beta/openai`).
+  `google` is Gemini through its OpenAI-compatible address; its model list drops the `models/` prefix and
+  models that cannot review text. Any OpenAI-compatible HTTPS service works as `openai` with its server URL.
   All calls stream; response capped at 1 MiB; evidence capped at 400 KB.
 * **Light** review sends the stated purpose + agent inputs/requests (with a
   short preceding prompt/menu excerpt from `_prompt_context`), scores

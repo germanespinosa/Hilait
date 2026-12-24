@@ -4,6 +4,7 @@
     {
       "version": "1.0.5",
       "date": "2026-12-24",
+      "commit": "dfd2ddb30f73bee2b7ec39ca011e5ecc3a19ec95",
       "notes": [
         "Every password box has an eye button that shows what you typed."
       ]

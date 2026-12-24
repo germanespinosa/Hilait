@@ -222,7 +222,7 @@ class WebPush:
         reason = request["reason"][:160].strip() + ("…" if len(request["reason"]) > 160 else "")
         await self.notify("agent_token_request", {"enrollment_id": request["id"]},
                           title=f"Unverified token request: {request['name']}",
-                          body=f"Approve only if you started this agent. Reason: {reason}",
+                          body=f"Approve only if you started this agent, with the code it gives you. Reason: {reason}",
                           url="/#settings=agents", tag=f"token-{request['id']}")
 
     async def notify_sudo(self, item: dict) -> None:

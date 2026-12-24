@@ -2,6 +2,14 @@
   "repo": "germanespinosa/Hilait",
   "releases": [
     {
+      "version": "1.0.2",
+      "date": "2026-12-24",
+      "notes": [
+        "A new agent can ask for its own token: give it only your Hilait address ending in /mcp. It tells you a six-digit code, and you type that code in Settings → Agent Access to approve it, so you know which agent you are letting in.",
+        "Approving a new agent's token request now always asks for your passkey."
+      ]
+    },
+    {
       "version": "1.0.1",
       "date": "2026-12-24",
       "commit": "57775603162a6a389015fb9cbba3a9ddf8e4cc6c",

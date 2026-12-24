@@ -155,6 +155,8 @@ body.modal-open { overflow: hidden; }
 .setting-row .actions { margin-top: 12px; justify-content: flex-start; }
 .setting-row code { display: inline-block; margin-top: 9px; padding: 7px 9px; border: 1px solid var(--line); border-radius: var(--radius-sm); color: var(--text); overflow-wrap: anywhere; }
 .token-request { border-left: 3px solid var(--accent); }
+.token-code { margin-top: 14px; }
+.token-code input { max-width: 180px; font-family: var(--font-mono); font-size: 18px; letter-spacing: 0.15em; }
 .token-machine-choices { margin-top: 14px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius); max-height: 220px; overflow: auto; }
 .token-machine-choices .setting-row { margin: 6px 0 0; padding: 8px 10px; }
 .setting-row.check { display: flex; }

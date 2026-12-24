@@ -116,9 +116,9 @@ def sign_in(passkeys, authenticator: SoftAuthenticator) -> dict:
     return passkeys.login(authenticator.get(options), authenticator.prf(options))
 
 
-async def confirmed(client, headers: dict, authenticator: SoftAuthenticator, action: str, target: str = "") -> dict:
+async def confirmed(client, headers: dict, authenticator: SoftAuthenticator, action: str, target: str = "", **extra) -> dict:
     """The `passkey` field for a request that needs a step-up check."""
-    challenge = await client.post("/api/passkeys/challenge", json={"action": action, "target": target},
+    challenge = await client.post("/api/passkeys/challenge", json={"action": action, "target": target, **extra},
                                   headers={**headers, "Origin": authenticator.origin})
     assert challenge.status_code == 200 and challenge.json()["required"], challenge.text
     return {"passkey": authenticator.get(challenge.json()["options"])}

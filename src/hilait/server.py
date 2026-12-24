@@ -44,6 +44,7 @@ from .updates import UpdateManager
 from .updater import VERSION_PATTERN, version_key
 
 STATIC = Path(__file__).parent / "static"
+ENROLLMENT_WAIT_SECONDS = 20
 LOG = logging.getLogger(__name__)
 
 
@@ -339,8 +340,6 @@ def create_app(root: Path | None = None) -> FastAPI:
             if not agent_id or not profile_id:
                 raise ValueError("Choose the agent and machine first.")
             return f"{agent_id}/{profile_id}/{privilege}", privilege == "elevated"
-        if action == "agent_token_approve":
-            return target, False
         if action == "sudo_password":
             runtime.sessions.get(target)
             return target, True  # types a root-capable password
@@ -348,7 +347,8 @@ def create_app(root: Path | None = None) -> FastAPI:
             if not VERSION_PATTERN.fullmatch(target):
                 raise ValueError("Choose a version from the list.")
             return target, True  # changes the code that holds every credential
-        if action in {"passkey_add", "passkey_delete", "passkey_policy", "connection_address", "backup_create"}:
+        if action in {"passkey_add", "passkey_delete", "passkey_policy", "connection_address", "backup_create",
+                      "agent_token_approve"}:
             return target, True
         raise ValueError("Unknown passkey action.")
 
@@ -464,10 +464,11 @@ def create_app(root: Path | None = None) -> FastAPI:
         return {"name": "Hilait", "server_url": url,
                 "mcp": {"command": "hilait", "args": ["mcp", "--server", url]},
                 "hosted_mcp": {"url": url + "/mcp", "transport": "streamable-http",
-                               "auth": "Authorization: Bearer <agent token>"},
+                               "auth": "Authorization: Bearer <agent token>",
+                               "without_token": "Only request_agent_token and agent_token_status are offered."},
                 "enrollment": {"request": "/api/agent-enrollment",
                                "status": "/api/agent-enrollment/{id}/status"},
-                "instructions": "Install the hilait package, add this MCP server, call request_agent_token with your name and reason, and poll agent_token_status until the administrator approves. Machine access needs separate approval."}
+                "instructions": "Connect to hosted_mcp without a token (or install the hilait package and add the mcp command), call request_agent_token with your name and reason, tell your user the six-digit code it returns, and call agent_token_status until they approve. Machine access needs separate approval."}
 
     @app.get("/api/auth/mode")
     async def auth_mode(response: Response):
@@ -611,26 +612,39 @@ def create_app(root: Path | None = None) -> FastAPI:
     async def state():
         return runtime.state()
 
-    @app.post("/api/agent-enrollment")
-    async def request_agent_token(payload: dict, request: Request, response: Response):
-        response.headers["Cache-Control"] = "no-store"
+    async def start_enrollment(name: str, reason: str, request: Request) -> dict:
         runtime.require_ready()
-        result = runtime.enrollment.create(str(payload.get("name", "")),
-                                           str(payload.get("reason", "")),
-                                           request.client.host if request.client else "unknown")
+        result = runtime.enrollment.create(name, reason, request.client.host if request.client else "unknown")
         runtime.agents._notify({"type": "agent_token_request"})
         asyncio.create_task(runtime.ntfy.notify_agent_token(result))
         asyncio.create_task(runtime.push.notify_agent_token(result))
         return result
 
+    async def enrollment_status(request_id: str, claim: str, *, wait: bool) -> dict:
+        """The request's state; with `wait`, hold the answer for a while in case the owner decides."""
+        until = time.monotonic() + (ENROLLMENT_WAIT_SECONDS if wait else 0)
+        while True:
+            runtime.require_ready()
+            result = runtime.enrollment.status(request_id, claim)
+            if result["state"] != "Pending" or time.monotonic() >= until:
+                return result
+            await asyncio.sleep(0.5)
+
+    remote_mcp.enroll(start_enrollment, enrollment_status, public_url)
+
+    @app.post("/api/agent-enrollment")
+    async def request_agent_token(payload: dict, request: Request, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        return await start_enrollment(str(payload.get("name", "")), str(payload.get("reason", "")), request)
+
     @app.post("/api/agent-enrollment/{request_id}/status")
     async def agent_token_status(request_id: uuid.UUID, payload: dict, response: Response):
         response.headers["Cache-Control"] = "no-store"
-        runtime.require_ready()
-        return runtime.enrollment.status(str(request_id), str(payload.get("claim", "")))
+        return await enrollment_status(str(request_id), str(payload.get("claim", "")), wait=payload.get("wait") is True)
 
     @app.post("/api/agent-enrollment/{request_id}/approve")
     async def approve_agent_token(request_id: uuid.UUID, payload: dict, session: str = Depends(admin_session)):
+        runtime.enrollment.check_code(str(request_id), str(payload.get("code", "")))
         require_passkey(session, "agent_token_approve", str(request_id), payload)
         selected = set(payload.get("connection_ids", []))
         if not selected <= {profile["id"] for profile in runtime.store.profiles()}:
@@ -1163,6 +1177,8 @@ def create_app(root: Path | None = None) -> FastAPI:
     async def passkey_challenge(payload: dict, request: Request, session: str = Depends(admin_session)):
         action = payload.get("action", "")
         target, elevated = step_up_target(action, str(payload.get("target", "")))
+        if action == "agent_token_approve":  # a mistyped code should not cost a passkey prompt
+            runtime.enrollment.check_code(target, str(payload.get("code", "")))
         if action == "authorization_file_access":
             item = next(a for a in runtime.agents.authorizations() if a["id"] == target)
             scopes = ["None", "Remote", "LocalTransfers"]

@@ -81,15 +81,62 @@ def _result(response):
     return data.get("result", data) if set(data) == {"result"} else data
 
 
-async def test_hosted_mcp_requires_agent_token(hosted):
+async def test_hosted_mcp_refuses_wrong_tokens(hosted):
     _, url, _ = hosted
     async with httpx.AsyncClient() as client:
         body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
-        missing = await client.post(url, json=body)
-        assert missing.status_code == 401 and missing.headers["www-authenticate"].startswith("Bearer")
+        for value in ("Bearer", "Bearer x", "Basic abcdefghijkl"):
+            refused = await client.post(url, json=body, headers={"Authorization": value})
+            assert refused.status_code == 401 and refused.headers["www-authenticate"].startswith("Bearer")
         wrong = await client.post(url, json=body, headers={"Authorization": "Bearer " + "0" * 64})
         assert wrong.status_code == 401
         assert wrong.headers["x-frame-options"] == "DENY"  # security middleware still applies
+
+
+async def test_agent_without_a_token_gets_one_with_its_code(hosted, monkeypatch):
+    runtime, url, in_server = hosted
+    monkeypatch.setattr("hilait.server.ENROLLMENT_WAIT_SECONDS", 3)
+    async with streamable_http_client(url) as streams, ClientSession(streams[0], streams[1]) as agent:
+        await agent.initialize()
+        # Without a token there is nothing here but the way to ask for one.
+        assert {tool.name for tool in (await agent.list_tools()).tools} == {"request_agent_token", "agent_token_status"}
+        assert (await agent.call_tool("connections", {})).is_error
+        short = await agent.call_tool("request_agent_token", {"name": "Codex", "reason": "please"})
+        assert short.is_error and "20" in short.content[0].text
+        asked = _result(await agent.call_tool("request_agent_token", {
+            "name": "Codex on laptop", "reason": "I was just installed and need to reach the lab machines."}))
+        assert asked["state"] == "Pending" and len(asked["code"]) == 6
+        ids = {"id": asked["id"], "claim": asked["claim"]}
+        assert (await agent.call_tool("agent_token_status", {**ids, "claim": "wrong"})).is_error
+        assert (await agent.call_tool("agent_token_status", {**ids, "id": "not-an-id"})).is_error
+
+        waiting = asyncio.create_task(agent.call_tool("agent_token_status", ids))  # answers as soon as it is decided
+        await asyncio.sleep(0.6)
+        assert not waiting.done()
+        runtime.enrollment.check_code(asked["id"], asked["code"])
+        entry, token = runtime.store.create_agent("Codex on laptop")
+        runtime.enrollment.decide(asked["id"], True, token)
+        approved = _result(await waiting)
+    assert approved["token"] == token
+    # The token is there once; the setups say where it goes and name the address the agent used.
+    assert str(approved).count(token) == 1
+    assert url in approved["setups"]["Codex"]["text"] and "<token>" in approved["setups"]["Codex"]["text"]
+    async with httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http:
+        async with streamable_http_client(url, http_client=http) as streams, ClientSession(streams[0], streams[1]) as agent:
+            await agent.initialize()
+            tools = {tool.name for tool in (await agent.list_tools()).tools}
+            assert "connections" in tools and "request_agent_token" not in tools
+
+
+async def test_hosted_enrollment_is_refused_while_locked(tmp_path):
+    app = create_app(tmp_path / "locked")
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+            answer = await client.post("/mcp", headers={"Accept": "application/json, text/event-stream"}, json={
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                    "name": "request_agent_token", "arguments": {"name": "Agent", "reason": "I need to reach machines."}}})
+            assert answer.status_code == 200, answer.text
+            assert answer.json()["result"]["isError"] and "locked" in answer.text.lower()
 
 
 async def test_hosted_mcp_full_agent_flow(hosted):

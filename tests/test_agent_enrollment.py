@@ -2,13 +2,14 @@ import httpx
 import pytest
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 from fastapi.testclient import TestClient
 
 from hilait import mcp_server
 from hilait.server import create_app
-from soft_authenticator import sign_in
+from soft_authenticator import ORIGIN, confirmed, sign_in
 
 
 @pytest.mark.asyncio
@@ -37,9 +38,26 @@ async def test_agent_enrollment_requires_unlocked_hilait_and_private_claim(tmp_p
         assert (await client.post(f"/api/agent-enrollment/{item['id']}/approve",
                                   headers={"Authorization": "Bearer not-a-session"},
                                   json={"connection_ids": ["one"]})).status_code == 401
-        approved = await client.post(f"/api/agent-enrollment/{item['id']}/approve", headers=admin,
-                                     json={"connection_ids": ["one"]})
+        # The six-digit code goes only to the agent; the owner never sees it in Hilait.
+        assert len(item["code"]) == 6 and item["code"].isdigit()
+        state = (await client.get("/api/state", headers=admin)).json()
+        assert "code" not in state["tokenRequests"][0] and item["code"] not in str(list(runtime.audit.records()))
+        approve = f"/api/agent-enrollment/{item['id']}/approve"
+        other = (await client.post("/api/agent-enrollment", json=request)).json()
+        assert other["code"] != item["code"]
+        for code in (None, "", "12345", other["code"]):  # another request's code does not approve this one
+            assert (await client.post(approve, headers=admin, json={"connection_ids": ["one"], "code": code})).status_code == 400
+            challenge = await client.post("/api/passkeys/challenge", headers={**admin, "Origin": ORIGIN},
+                                          json={"action": "agent_token_approve", "target": item["id"], "code": code})
+            assert challenge.status_code == 400
+        # The right code still needs the passkey, although approvals are set to never ask.
+        body = {"connection_ids": ["one"], "code": f"{item['code'][:3]} {item['code'][3:]}"}
+        assert (await client.post(approve, headers=admin, json=body)).status_code == 403
+        assert len(runtime.store.agents()) == 0
+        body |= await confirmed(client, admin, runtime.authenticator, "agent_token_approve", item["id"], code=item["code"])
+        approved = await client.post(approve, headers=admin, json=body)
         assert approved.status_code == 200, approved.text
+        assert item["code"] not in str(runtime.enrollment.requests[item["id"]])
         assert "token" not in approved.json()
         claimed = (await client.post(status_url, json={"claim": item["claim"]})).json()
         assert claimed["state"] == "Approved" and len(claimed["token"]) == 64
@@ -76,11 +94,25 @@ async def test_agent_enrollment_denial_and_expiry(tmp_path, unlock, monkeypatch)
                                   json={"connection_ids": []})).status_code == 400
 
 
+async def test_approved_token_is_erased_after_an_hour(tmp_path, unlock, monkeypatch):
+    app = create_app(tmp_path)
+    unlock(app.state.runtime)
+    enrollment = app.state.runtime.enrollment
+    item = enrollment.create("Agent", "I need a token so I can request machines.", "192.0.2.1")
+    enrollment.decide(item["id"], True, "secret-token")
+    assert enrollment.status(item["id"], item["claim"])["token"] == "secret-token"
+    now = time.time()
+    monkeypatch.setattr("hilait.enrollment.time.time", lambda: now + 3601)
+    assert enrollment.status(item["id"], item["claim"]) == {"id": item["id"], "state": "Expired"}
+    assert "secret-token" not in str(enrollment.requests)
+
+
 def test_mcp_bootstrap_stores_token_without_exposing_it_to_agent(tmp_path, unlock, monkeypatch):
     app = create_app(tmp_path / "server")
     session = unlock(app.state.runtime)
     app.state.runtime.store.save_profiles([{"id": "machine", "name": "Machine", "host": "host.example",
                                            "username": "root", "port": 22, "allowed_agent_ids": None}])
+    monkeypatch.setattr("hilait.server.ENROLLMENT_WAIT_SECONDS", 0)
     monkeypatch.setattr(mcp_server, "user_data_path", lambda *args: tmp_path / "client")
     with TestClient(app) as client:
         class LocalClient:
@@ -109,10 +141,17 @@ def test_mcp_bootstrap_stores_token_without_exposing_it_to_agent(tmp_path, unloc
         requested = call("request_agent_token", name="MCP agent",
                          reason="I need a named identity to request approved access to one machine.")
         assert requested["state"] == "Pending" and "claim" not in requested
+        assert len(requested["code"]) == 6 and "Tell your user" in requested["instruction"]
+        again = call("request_agent_token", name="MCP agent", reason="Asking a second time shows the same code.")
+        assert again["code"] == requested["code"]
         assert call("agent_token_status")["state"] == "Pending"
+        headers = {"Authorization": "Bearer " + session}
+        challenge = client.post("/api/passkeys/challenge", headers={**headers, "Origin": ORIGIN}, json={
+            "action": "agent_token_approve", "target": requested["id"], "code": requested["code"]}).json()
         approved = client.post(f"/api/agent-enrollment/{requested['id']}/approve",
-                               headers={"Authorization": "Bearer " + session},
-                               json={"connection_ids": ["machine"]})
+                               headers=headers,
+                               json={"connection_ids": ["machine"], "code": requested["code"],
+                                     "passkey": app.state.runtime.authenticator.get(challenge["options"])})
         assert approved.status_code == 200
         claimed = call("agent_token_status")
         assert claimed["ready"] is True and "token" not in claimed

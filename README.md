@@ -96,7 +96,7 @@ Some synced passkeys return a different unlock value on another device. If that 
 
 Removing a passkey signs out every other browser and switches new data to a new key. A copy of your data made *before* that can still be opened with the removed passkey.
 
-Choose when approvals ask for a passkey: never, for **elevated access and sudo** (the default), or for **every approval**. Each check is tied to one action, works once, and expires after two minutes. Adding or removing passkeys, updates, backups, typing a sudo password, and moving a machine with saved passwords to another address always ask. Rejecting, pausing, revoking, and taking over never ask.
+Choose when approvals ask for a passkey: never, for **elevated access and sudo** (the default), or for **every approval**. Each check is tied to one action, works once, and expires after two minutes. Approving a new agent's token request, adding or removing passkeys, updates, backups, typing a sudo password, and moving a machine with saved passwords to another address always ask. Rejecting, pausing, revoking, and taking over never ask.
 
 ## Use the workspace
 
@@ -118,14 +118,24 @@ Sessions on Windows SSH machines open the account's default OpenSSH shell, exact
 
 ### Hosted MCP endpoint (recommended)
 
-Hilait serves MCP itself at `https://<your Hilait address>/mcp` (Streamable HTTP), so nothing needs installing on the agent's computer. Open **Settings → Agent Access → Create agent access**, name the agent, and choose **Connect**. The dialog has a tab for each client with the exact command or configuration to copy: Claude Code, Codex, Antigravity, Cursor, OpenClaw, Hermes, Gemini CLI, and VS Code & Copilot. For Claude Code, run the command once where it runs:
+Hilait serves MCP itself at `https://<your Hilait address>/mcp` (Streamable HTTP), so nothing needs installing on the agent's computer.
+
+**Let the agent ask for its token.** Tell a newly installed agent that there is an MCP server at that address, for example `claude mcp add --scope user --transport http hilait https://hilait.example.com/mcp`, and ask it to request a token. Without a token it is offered only two tools, `request_agent_token` and `agent_token_status`. Then:
+
+1. The agent tells you a six-digit code, and Hilait notifies you of the request.
+2. In **Settings → Agent Access**, choose the machines the agent may see (none are selected by default), type the code into its request, and confirm with your passkey. Hilait never shows you the code, so you can approve only a request whose code your own agent gave you.
+3. The agent receives its token with instructions to save it in its own configuration, and reconnects. The agent sees the token while doing this; use the local bridge below if it should not.
+
+A request expires after ten minutes, and an approved token can be collected for one hour.
+
+**Or create the access yourself.** Open **Settings → Agent Access → Create agent access**, name the agent, and choose **Connect**. The dialog has a tab for each client with the exact command or configuration to copy: Claude Code, Codex, Antigravity, Cursor, OpenClaw, Hermes, Gemini CLI, and VS Code & Copilot. For Claude Code, run the command once where it runs:
 
 ```bash
 claude mcp add --scope user --transport http hilait https://hilait.example.com/mcp --header "Authorization: Bearer <agent token>"
 claude mcp list   # hilait … ✓ Connected
 ```
 
-The **Other** tab has JSON for any other MCP client that supports Streamable HTTP and custom headers. Every request must carry the agent token; a missing, wrong, or revoked token gets HTTP 401. The token works like a password: anyone holding it can *request* access as that agent (each request still needs your approval). Revoke it in Agent Access at any time. The hosted endpoint offers the ten machine tools below; agents cannot self-enroll through it.
+The **Other** tab has JSON for any other MCP client that supports Streamable HTTP and custom headers. A wrong or revoked token gets HTTP 401. The token works like a password: anyone holding it can *request* access as that agent (each request still needs your approval). Revoke it in Agent Access at any time. The hosted endpoint offers the ten machine tools below.
 
 ### Local bridge with self-enrollment
 
@@ -142,7 +152,7 @@ Alternatively, an agent can run the `hilait mcp` bridge on its own computer and 
 }
 ```
 
-The agent calls `request_agent_token(name, reason)`, then `agent_token_status()` while you review the request under **Settings → Agent Access**. Choose the machines the new agent may see; none are selected by default. Approval creates its identity and the MCP bridge privately saves the token on the agent's computer. The token and its private claim secret never need to be pasted into the agent's prompt or MCP configuration. Rejection or a ten-minute timeout grants nothing. The bridge keeps the token for later runs; revoke it at any time in Agent Access. For a self-signed HTTPS instance, trust its certificate and set `--ca-cert /path/to/certificate.pem` in the MCP args. The server also exposes `POST /api/agent-enrollment` and `POST /api/agent-enrollment/{id}/status` for non-MCP clients; the status call requires the private claim returned when the request was created.
+The agent calls `request_agent_token(name, reason)`, tells you the six-digit code it gets, then calls `agent_token_status()` while you review the request under **Settings → Agent Access**. Type the code there to approve it. Choose the machines the new agent may see; none are selected by default. Approval creates its identity and the MCP bridge privately saves the token on the agent's computer. The token and its private claim secret never need to be pasted into the agent's prompt or MCP configuration. Rejection or a ten-minute timeout grants nothing. The bridge keeps the token for later runs; revoke it at any time in Agent Access. For a self-signed HTTPS instance, trust its certificate and set `--ca-cert /path/to/certificate.pem` in the MCP args. The server also exposes `POST /api/agent-enrollment` and `POST /api/agent-enrollment/{id}/status` for non-MCP clients; the status call requires the private claim returned when the request was created.
 
 The MCP process also exposes the two enrollment tools above and ten machine tools: `connections`, `request_access`, `access_status`, `release_access`, `terminal_write`, `terminal_read`, `terminal_screen`, `files`, `copy`, and `request_sudo`. Before a request reaches you, Hilait checks that the machine's SSH service answers (a TCP connection and the SSH greeting, within 5 seconds; no login is attempted). If it does not, the agent is told at once that the machine is not reachable and why (refused, no answer, unknown address, or not an SSH service), no request is created, and nothing is sent to you or to ntfy; the attempt is recorded in the activity log. Access requests that arrive while no Hilait page is open are not lost: the oldest one opens when you next load the page, and a **requests waiting** button above the connection search stays until every pending request is approved, rejected or expired. The `connections` result contains only permitted display names and IDs, without usernames or hostnames. Set **Allowed connections** per agent or choose an agent restriction when editing a machine. New machines allow all registered agents by default; permission to *request* a machine is not approval to *use* it.
 

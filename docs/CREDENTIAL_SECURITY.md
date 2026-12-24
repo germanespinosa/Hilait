@@ -73,6 +73,14 @@ the authenticator keeps one. Checks for a particular action are single-use, expi
 browser session, action and target. Sign-in challenges are signed rather than stored, so flooding the public sign-in
 endpoint cannot push out your own.
 
+## New agents
+
+Anyone who can reach Hilait can ask for an agent token and choose any name, so a request proves nothing by itself. The
+agent that asks gets a six-digit code to tell its user, and approving takes that code and a passkey check. Hilait
+never displays the code or puts it in notifications or the activity log. Pending requests never share a code, and a code
+is useless without the owner's session and passkey. An agent connected to the hosted endpoint sees its token while it
+saves it; the local bridge stores the token without showing it to the agent.
+
 ## Backups
 
 A backup contains the saved credentials, so it is only as strong as its passphrase. The passphrase (20 characters or

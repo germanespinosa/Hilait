@@ -6,7 +6,7 @@ lives, and the invariants that changes must preserve. The user-facing
 behaviour is documented in [README.md](../README.md); credential handling is
 documented in [CREDENTIAL_SECURITY.md](CREDENTIAL_SECURITY.md).
 
-*Last reviewed for package version **1.0.1** (passkey-only sign-in, vault, backups),
+*Last reviewed for package version **1.0.2** (passkey-only sign-in, vault, backups),
 2026-12-24.* Update this file
 whenever a change alters the architecture, an API, a stored file, or an
 invariant listed below.
@@ -65,9 +65,9 @@ src/hilait/
   passkeys.py      WebAuthn: invitations, registration, sign-in, step-up checks, approval policy
   transfers.py     Hilait-managed server transfer folders (root setting, per agent/machine/tier folders, admin browse API)
   agents.py        Grants, tiers (legacy/normal/elevated), standing authorizations, idle timeout
-  enrollment.py    Remote agent self-enrollment requests (claim-secret protected)
+  enrollment.py    Remote agent self-enrollment requests (claim secret for the agent, six-digit code the owner types to approve)
   mcp_server.py    stdio MCP bridge run on the agent's machine; forwards to /agent/{tool}. `register_agent_tools()` is shared with remote_mcp.py (its tools pass `locals()`; the wrapper drops the captured `call` key)
-  remote_mcp.py    Hosted MCP endpoint at /mcp (stateless Streamable HTTP); agent bearer token per request; tools run in-process via run_agent_tool
+  remote_mcp.py    Hosted MCP endpoint at /mcp (stateless Streamable HTTP); agent bearer token per request; tools run in-process via run_agent_tool. Requests without a token reach a second server with only the two enrollment tools
   updates.py       Settings → Updates: release list (releases.json on GitHub), guarded update requests, `hilait updater install`
   updater.py       Standalone stdlib root updater (copied to /usr/local/lib/hilait-updater): installs a release commit, adds the transfer-folder ReadWritePaths drop-in, refreshes itself from a newer shipped copy (UPDATER_VERSION), restarts, health-checks, rolls back
   review.py        LLM activity review: evidence building, prompts, provider streaming, result validation
@@ -160,7 +160,7 @@ Key wiring facts:
 | Owner | A passkey (WebAuthn, user verification required) with a PRF value that opens the vault → 12 h session token; only its SHA-256 is kept, in memory. Nothing else signs in. | `Passkeys.login`, `AdminAuth.valid` |
 | Whoever holds an invitation | One-time token (15 min) that adds a passkey: `#setup=` from the server's output while nothing is configured, `#add=` created by the owner with a step-up check | `Passkeys._invited` |
 | Agent | 64-hex token; `agents.json` stores SHA-256 hash + encrypted copy | `Store.agent_for_token` |
-| Enrolling agent | Private `claim` secret returned once by `POST /api/agent-enrollment` | `AgentEnrollment.status` |
+| Enrolling agent | Private `claim` secret returned once by `POST /api/agent-enrollment`; approval needs the six-digit code returned with it | `AgentEnrollment.status`, `check_code` |
 
 WebSockets check `Origin == http(s)://Host` and require the first message to
 be `{"type":"auth","token":...}`; validity is rechecked every message and at
@@ -170,7 +170,7 @@ version did; see CREDENTIAL_SECURITY.md).
 `hilait serve` refuses non-loopback `--host`; network exposure is only via
 `--lan`, which binds `0.0.0.0` with the self-signed cert from `tls.py`.
 
-**Step-up checks.** `passkeys.ALWAYS` actions ask for a passkey every time (updates, sudo password,
+**Step-up checks.** `passkeys.ALWAYS` actions ask for a passkey every time (updates, sudo password, agent token approval,
 adding/removing passkeys, approval policy, backups, moving a connection that has saved passwords).
 `APPROVALS` ask according to the policy (`off | elevated | all`, default `elevated`).
 
@@ -314,9 +314,13 @@ elevated}`.
   `HILAIT_AGENT_TOKEN` env), **or** self-enrolled remotely:
   `request_agent_token(name, reason)` → `POST /api/agent-enrollment`
   (requires Hilait unlocked; 20–1000-char reason; 5 req / 10 min per IP, 20
-  pending max) → admin approves in Agent Access choosing visible machines →
-  `agent_token_status()` retrieves the token with the claim and stores it
-  locally. Requests expire after 10 minutes.
+  pending max) → the agent tells its user the returned six-digit `code` → admin
+  types it in Agent Access (`check_code`, before the passkey check) and chooses
+  visible machines → `agent_token_status()` retrieves the token with the claim
+  (`wait: true` holds the answer up to `ENROLLMENT_WAIT_SECONDS`). The bridge stores
+  it locally; the hosted endpoint returns it with the `client_setups` texts so the
+  agent can save it itself. Requests expire after 10 minutes, the saved copy of an
+  approved token after 1 hour. `public()` must never include the code.
 * `GET /.well-known/hilait` advertises the MCP command and enrollment
   endpoints.
 
@@ -546,8 +550,8 @@ token requests, sudo requests (`_sudo`) and review alerts also go to
 `runtime.push`. A 404/410 from a push service deletes that device.
 
 Agent (Bearer agent token): `POST /agent/{tool}`, and the hosted MCP endpoint
-`GET|POST|DELETE /mcp` (raw ASGI route to `RemoteMCP`; 401 without a valid
-token; the SDK session manager runs inside the FastAPI lifespan). Tool
+`GET|POST|DELETE /mcp` (raw ASGI route to `RemoteMCP`; 401 for a wrong
+token, only the enrollment tools without one; the SDK session manager runs inside the FastAPI lifespan). Tool
 refusals are raised as MCP `ToolError` so agents see the reason.
 `GET /api/agents/{id}/config` returns `{url, clients, bridge (stdio JSON with
 --server)}` built from the request's address. `clients` comes from `clients.py`: one
@@ -694,7 +698,7 @@ hilait serve --open          # local run on http://localhost:8765 (passkeys refu
     (so they cannot bridge tiers that `copy` keeps apart).
 12. Actions that grant or widen access go through `require_passkey()` in
     server.py (grant approve, sudo approve, authorization create/extend,
-    file-access widening, agent token approve). So do the `ALWAYS` actions. The browser side is
+    file-access widening). So do the `ALWAYS` actions, which include agent token approval. The browser side is
     automatic: `api()` in app.js/approve.js routes through
     `HilaitPasskey.attach()`, whose `stepFor()` must list every such
     endpoint. Narrowing actions (reject, pause, revoke) never require one.

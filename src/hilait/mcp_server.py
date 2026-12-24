@@ -19,6 +19,12 @@ from .agents import AGENT_WARNING
 from .storage import atomic_json
 
 
+CODE_INSTRUCTION = (
+    "Tell your user this six-digit code now, in your reply, before calling anything else: they must type it in "
+    "Hilait under Settings → Agent Access to approve you. Give it only to your user. Then call agent_token_status; "
+    "if it is still Pending, let your user know you are waiting. The request expires after 10 minutes.")
+
+
 def build_mcp(server_url: str | None = None, ca_cert: str | None = None) -> MCPServer:
     base = (server_url or os.environ.get("HILAIT_SERVER_URL") or "http://127.0.0.1:8765").rstrip("/")
     parsed = urlsplit(base)
@@ -51,25 +57,29 @@ def build_mcp(server_url: str | None = None, ca_cert: str | None = None) -> MCPS
                 raise ToolError(str(message))
             return response.json()
 
-    @mcp.tool(description="Ask the Hilait administrator to create an agent identity for this server. Use this before other tools when no token has been configured. State who you are and why you need access; no machine access is granted automatically.")
+    def tell_user(code: str | None) -> dict:
+        return {"code": code, "instruction": CODE_INSTRUCTION} if code else {
+            "instruction": "Call agent_token_status to check the decision."}
+
+    @mcp.tool(description="Ask the Hilait administrator to create an agent identity for this server. Use this before other tools when no token has been configured. State who you are and why you need access (20–1000 characters). It returns a six-digit code: tell it to your user, who types it into Hilait to approve you. No machine access is granted automatically.")
     def request_agent_token(name: str, reason: str) -> dict:
         if token:
             return {"state": "Already enrolled", "ready": True, "warning": AGENT_WARNING}
         if saved.get("pending"):
-            return {"id": saved["pending"]["id"], "state": "Pending", "instruction": "Call agent_token_status to check the decision."}
+            return {"id": saved["pending"]["id"], "state": "Pending", **tell_user(saved["pending"].get("code"))}
         result = post("/api/agent-enrollment", {"name": name, "reason": reason})
-        saved["pending"] = {"id": result["id"], "claim": result.pop("claim")}
+        saved["pending"] = {"id": result["id"], "claim": result.pop("claim"), "code": result.get("code")}
         atomic_json(credential_file, saved)
-        return {**result, "instruction": "Wait for the Hilait administrator to approve this request, then call agent_token_status."}
+        return {**result, **tell_user(result.get("code"))}
 
-    @mcp.tool(description="Check the pending agent-token request. Once the administrator approves it, the token is saved privately on this computer and the other Hilait tools become available.")
+    @mcp.tool(description="Check the pending agent-token request; waits up to 20 seconds for a decision. Once the administrator approves it, the token is saved privately on this computer and the other Hilait tools become available.")
     def agent_token_status() -> dict:
         nonlocal token
         pending = saved.get("pending")
         if not pending:
             return {"state": "Ready" if token else "No request", "ready": bool(token),
                     **({"warning": AGENT_WARNING} if token else {})}
-        result = post(f"/api/agent-enrollment/{pending['id']}/status", {"claim": pending["claim"]})
+        result = post(f"/api/agent-enrollment/{pending['id']}/status", {"claim": pending["claim"], "wait": True})
         state = result["state"]
         if state == "Approved":
             token = result["token"]

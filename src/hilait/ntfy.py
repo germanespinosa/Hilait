@@ -105,7 +105,7 @@ class NtfyNotifier:
             return
         reason = request["reason"][:180].strip() + ("…" if len(request["reason"]) > 180 else "")
         payload = {"topic": config["topic"], "title": f"Hilait: unverified token request ({request['name']})",
-                   "message": f"Anyone who can reach Hilait can send this; approve only if you started this agent.\n"
+                   "message": f"Anyone who can reach Hilait can send this; approve only if you started this agent, with the six-digit code it gives you.\n"
                               f"Stated reason: {reason}\nExpires in 10 minutes. Machines stay off until you choose them.",
                    "priority": 4,
                    "actions": [{"action": "view", "label": "Review in Agent Access",

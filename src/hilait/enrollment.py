@@ -21,11 +21,16 @@ class AgentEnrollment:
         self.store = store
         self.audit = audit
         self.lock = threading.RLock()
-        self.requests: dict[str, dict] = store.read_secure("agent-enrollment.json", {})
+        self.requests: dict[str, dict] = {}
         self.attempts: dict[str, deque[float]] = defaultdict(deque)
 
+    def load(self) -> None:
+        """Read saved requests once Hilait is unlocked."""
+        with self.lock:
+            self.requests = self.store.read_secure("agent-enrollment.enc", {})
+
     def _save(self) -> None:
-        self.store.write_secure("agent-enrollment.json", self.requests)
+        self.store.write_secure("agent-enrollment.enc", self.requests)
 
     def _expire(self) -> None:
         now = time.monotonic()

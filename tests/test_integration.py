@@ -1,6 +1,5 @@
 import asyncio
 import base64
-import os
 import sys
 from pathlib import Path
 
@@ -26,10 +25,10 @@ async def fixture_server(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_ssh_host_trust_terminal_sftp_and_agent_scope(tmp_path, fixture_server, activate_otp):
+async def test_ssh_host_trust_terminal_sftp_and_agent_scope(tmp_path, fixture_server, unlock):
     app = create_app(tmp_path / "data")
     runtime = app.state.runtime
-    activate_otp(runtime)
+    unlock(runtime)
     profile = {"id":"machine-1", "name":"Loopback", "host":"127.0.0.1", "port":fixture_server,
                "username":"harbor-test", "secret":runtime.store.encrypt("loopback-fixture-only"),
                "platform":"unix", "allowed_agent_ids":None}
@@ -76,7 +75,7 @@ async def test_ssh_host_trust_terminal_sftp_and_agent_scope(tmp_path, fixture_se
         with pytest.raises(PermissionError):
             runtime.agents.owned(agent,pending.id,active=True)
         runtime.agents.change(pending,"Approved","Test resume")
-        await runtime.agents.release(agent,pending.id,close_connection=True)
+        await runtime.agents.release(agent,pending.id)
         assert pending.session_id not in runtime.sessions.sessions
         assert all(token not in path.read_text() for path in runtime.audit.path.rglob("*.audit"))
     finally:
@@ -85,7 +84,7 @@ async def test_ssh_host_trust_terminal_sftp_and_agent_scope(tmp_path, fixture_se
 
 
 @pytest.mark.asyncio
-async def test_api_token_and_machine_authorization(tmp_path, activate_otp):
+async def test_api_token_and_machine_authorization(tmp_path, unlock):
     app = create_app(tmp_path)
     runtime = app.state.runtime
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
@@ -98,10 +97,7 @@ async def test_api_token_and_machine_authorization(tmp_path, activate_otp):
         assert f"Hilait v{app.version} · build {app.state.build}" in approval.text
         assert (await client.get("/static/fonts/jetbrains-mono-latin-400-normal.woff2")).status_code == 200
         assert (await client.get("/api/state")).status_code == 401
-        headers = {"Authorization":"Bearer "+runtime.store.admin_token}
-        blocked = await client.post("/api/profiles", headers=headers, json={"name":"One","host":"localhost","username":"ada"})
-        assert blocked.status_code == 403
-        headers = {"Authorization":"Bearer "+activate_otp(runtime)}
+        headers = {"Authorization":"Bearer "+unlock(runtime)}
         created = await client.post("/api/profiles", headers=headers, json={"name":"One","host":"localhost","username":"ada"})
         assert created.status_code == 200, created.text
         profile = created.json()

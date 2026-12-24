@@ -10,7 +10,6 @@ Group=hilait
 WorkingDirectory=/var/lib/hilait
 Environment=HILAIT_DATA_DIR=/var/lib/hilait
 Environment=HILAIT_TRANSFER_DIR=/var/lib/hilait-transfers
-LoadCredential=master.key:/etc/hilait/master.key
 StateDirectory=hilait hilait-transfers
 StateDirectoryMode=0700
 ExecStart=/opt/hilait-venv/bin/hilait serve --lan --port 8765
@@ -31,6 +30,9 @@ ProtectControlGroups=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 RestrictSUIDSGID=yes
 LockPersonality=yes
+# The data key exists only in memory: keep it out of swap and core dumps.
+MemorySwapMax=0
+LimitCORE=0
 
 [Install]
 WantedBy=multi-user.target

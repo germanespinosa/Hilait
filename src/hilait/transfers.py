@@ -116,7 +116,7 @@ class TransferArea:
 
     # Administrator access to the transfer area through the browser.
 
-    def _existing_root(self) -> Path:
+    def existing_root(self) -> Path:
         root = self.root()
         if not root.is_dir():
             return self._ensure_root(self._validate_root(str(root)))
@@ -135,7 +135,7 @@ class TransferArea:
 
     def _target(self, relative: str, *, exists: bool) -> tuple[Path, Path]:
         relative = self._relative(relative)
-        root = self._existing_root()
+        root = self.existing_root()
         try:
             return root, local_path(str(root), relative or ".", exists=exists)
         except FileNotFoundError as exc:

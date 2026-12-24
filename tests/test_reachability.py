@@ -49,9 +49,9 @@ async def test_probe_messages_name_the_machine_but_never_the_host():
         await probe_ssh("Box", "no-such-host.invalid", 22)
 
 
-async def test_unreachable_machine_refuses_request_immediately_without_a_grant(tmp_path, activate_otp):
+async def test_unreachable_machine_refuses_request_immediately_without_a_grant(tmp_path, unlock):
     runtime = create_app(tmp_path).state.runtime
-    activate_otp(runtime)
+    unlock(runtime)
     runtime.store.save_profiles([{"id": "box", "name": "AlfredBackup", "host": "127.0.0.1", "port": closed_port(),
                                   "username": "ada"}])
     agent, _ = runtime.store.create_agent("Agent")
@@ -67,13 +67,13 @@ async def test_unreachable_machine_refuses_request_immediately_without_a_grant(t
     assert record and record[-1]["context"]["connection"] == "AlfredBackup"
 
 
-async def test_reachable_machine_request_proceeds_to_approval(tmp_path, activate_otp):
+async def test_reachable_machine_request_proceeds_to_approval(tmp_path, unlock):
     process = await asyncio.create_subprocess_exec(sys.executable, str(Path(__file__).parent / "ssh_fixture.py"),
                                                     str(tmp_path / "remote"), stdout=asyncio.subprocess.PIPE)
     port = int((await asyncio.wait_for(process.stdout.readline(), 15)).decode())
     try:
         runtime = create_app(tmp_path / "data").state.runtime
-        activate_otp(runtime)
+        unlock(runtime)
         runtime.store.save_profiles([{"id": "box", "name": "Box", "host": "127.0.0.1", "port": port, "username": "ada"}])
         agent, _ = runtime.store.create_agent("Agent")
         result = await run_agent_tool(runtime, agent, "request_access", {"connection": "box", "purpose": PURPOSE})

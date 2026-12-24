@@ -5,7 +5,7 @@ from __future__ import annotations
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 MAX_BODY_BYTES = 2 * 1024 * 1024  # JSON APIs; the largest legitimate body is a ~350 KB file chunk
-STREAMED_UPLOADS = ("/api/transfers/file",)  # administrator-only, written to disk as it streams
+STREAMED_UPLOADS = ("/api/transfers/file", "/api/backup/restore")  # administrator-only, with their own limits
 
 SECURITY_HEADERS = [
     (b"x-content-type-options", b"nosniff"),

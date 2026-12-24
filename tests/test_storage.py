@@ -1,99 +1,89 @@
-import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from hilait.files import local_path, remote_path
-from hilait.storage import Audit, Store
+from hilait.storage import Audit, LockedError, Store
+from soft_authenticator import TEST_KEY, open_store
 
 
-def test_encrypted_storage_and_audit_chain(tmp_path, activate_otp):
+def test_nothing_private_is_readable_or_writable_while_locked(tmp_path):
     store = Store(tmp_path)
-    with pytest.raises(PermissionError):
-        store.save_profiles([{"id": "one", "name": "Fixture"}])
-    activate_otp(store)
-    secret = store.encrypt("unique-private-password")
-    store.save_profiles([{"id": "one", "name": "Fixture", "secret": secret}])
-    assert "unique-private-password" not in (tmp_path / "connections.json").read_text()
-    assert "Fixture" not in (tmp_path / "connections.json").read_text()
-    assert store.decrypt(store.profiles()[0]["secret"]) == "unique-private-password"
+    for attempt in (lambda: store.save_profiles([]), store.profiles, lambda: store.read("known-hosts.json", {}),
+                    lambda: store.write_secure("x.enc", 1), lambda: store.encrypt("secret"), lambda: store.create_agent("A")):
+        with pytest.raises(LockedError):
+            attempt()
+    store.write("transfer-settings.json", {"directory": "/srv"})  # ordinary settings stay available
+    assert store.read("transfer-settings.json", {}) == {"directory": "/srv"}
+
+
+def test_encrypted_storage_and_deletion_markers(tmp_path):
+    store = open_store(tmp_path)
+    store.save_profiles([{"id": "one", "name": "Fixture", "secret": store.encrypt("unique-private-password")}])
     store.write("known-hosts.json", {"private.example:22": "fingerprint"})
     store.write("authorizations.json", [{"connection": "Fixture", "profile_id": "one"}])
-    assert "private.example" not in (tmp_path / "known-hosts.json").read_text()
-    assert "Fixture" not in (tmp_path / "authorizations.json").read_text()
-    assert store.read("known-hosts.json", {}) == {"private.example:22": "fingerprint"}
     store.write_secure("reviews.enc", {"g1": {"rationale": "sensitive session finding"}})
-    assert "sensitive session finding" not in (tmp_path / "reviews.enc").read_text()
-    assert store.read_secure("reviews.enc", {})["g1"]["rationale"] == "sensitive session finding"
+    everything = b"".join(path.read_bytes() for path in tmp_path.rglob("*") if path.is_file())
+    for private in (b"unique-private-password", b"Fixture", b"private.example", b"sensitive session finding"):
+        assert private not in everything
+    assert store.decrypt(store.profiles()[0]["secret"]) == "unique-private-password"
+    assert store.read("known-hosts.json", {}) == {"private.example:22": "fingerprint"}
+
     audit = Audit(store)
-    audit.write("access_requested", {"grant": "g1"}, {"purpose": "test"})
-    audit.write("terminal_output", {"grant": "g1"}, {"base64": "YWJj"})
-    first = audit._record_path(1)
-    assert first.exists()
-    assert "access_requested" not in first.read_text()
-    assert len(list(audit.path.rglob("*.audit"))) == 2
-    assert len(audit.session("g1")) == 2
+    audit.write("access_requested", {"grant": "g1", "agent": "Ada", "connection": "Box"}, {"purpose": "test"})
+    audit.write("terminal_output", {"grant": "g2"}, {"base64": "YWJj"})
+    assert b"access_requested" not in audit._record_path(1).read_bytes()
+    before = audit._record_path(2).read_bytes()
     audit.delete_session("g1")
-    assert not audit.session("g1")
-    assert audit.records()[-1]["kind"] == "session_log_deleted"
-    audit.write("check", {}, {})
-    first = audit._record_path(1)
-    second = audit._record_path(2)
-    second.write_bytes(first.read_bytes())
+    assert audit.session("g1") == [] and "g1" not in audit.grant_ids()
+    assert audit._record_path(2).read_bytes() == before  # other records are untouched
+    entry = audit.records()[-1]
+    assert entry["kind"] == "session_log_deleted"
+    assert entry["data"]["session"] == "g1" and entry["data"]["agent"] == "Ada" and entry["data"]["records"] == 1
+    reopened = Audit(open_store(tmp_path))
+    assert reopened.problems == [] and [r["sequence"] for r in reopened.records()] == [2, 3]
+
+
+def test_damaged_and_missing_records_are_reported_not_fatal(tmp_path):
+    audit = Audit(open_store(tmp_path))
+    for number in range(6):
+        audit.write("event", {"grant": "g1"}, {"number": number})
+    audit._record_path(2).write_bytes(b"")
+    audit._record_path(3).write_bytes(audit._record_path(1).read_bytes())
+    audit._record_path(5).unlink()
+    audit._record_path(6).unlink()
+    reopened = Audit(open_store(tmp_path))
+    text = " ".join(reopened.problems)
+    assert "record 2: damaged" in text and "record 3: damaged" in text and "records 5-6: missing" in text
+    kinds = [reopened._decode(reopened._record_path(7).read_bytes())["kind"]]
+    assert kinds == ["activity_log_damaged"]
     with pytest.raises(ValueError, match="chain"):
-        audit.records()
+        reopened.records()
+    assert [r["data"]["number"] for r in reopened.session("g1")] == [0, 3]  # what is left stays readable
+    reopened.write("event", {"grant": "g1"}, {"number": 7})
+    assert Audit(open_store(tmp_path)).session("g1")[-1]["data"]["number"] == 7
 
 
-def test_legacy_audit_migrates_without_changing_chain(tmp_path):
+def test_events_while_locked_are_kept_and_written_on_unlock(tmp_path):
     store = Store(tmp_path)
-    first = {"sequence": 1, "utc": "2026-01-01T00:00:00+00:00", "kind": "access_requested",
-             "context": {"grant": "g1"}, "data": {"purpose": "Preserve this"}, "previous": ""}
-    import base64
-    import hashlib
-    line1 = base64.b64encode(store.cipher.encrypt(json.dumps(first).encode()))
-    second = {**first, "sequence": 2, "kind": "terminal_output", "previous": hashlib.sha256(line1).hexdigest()}
-    line2 = base64.b64encode(store.cipher.encrypt(json.dumps(second).encode()))
-    legacy = tmp_path / "activity.audit"
-    legacy.write_bytes(line1 + b"\n" + line2 + b"\n")
-    legacy.chmod(0o600)
     audit = Audit(store)
-    assert [r["kind"] for r in audit.records()] == ["access_requested", "terminal_output"]
-    assert audit.records()[1]["_hash"] == hashlib.sha256(line2).hexdigest()
-    assert not legacy.exists()
-    assert audit._record_path(1).read_bytes() == line1
-    audit.write("access_state", {"grant": "g1"}, {"state": "Approved"})
-    assert len(Audit(Store(tmp_path)).records()) == 3
-
-
-def test_failed_legacy_migration_keeps_original_log(tmp_path, monkeypatch):
-    import base64
-    store = Store(tmp_path)
-    record = {"sequence": 1, "utc": "2026-01-01T00:00:00+00:00", "kind": "access_requested",
-              "context": {"grant": "g1"}, "data": None, "previous": ""}
-    legacy = tmp_path / "activity.audit"
-    original = base64.b64encode(store.cipher.encrypt(json.dumps(record).encode())) + b"\n"
-    legacy.write_bytes(original)
-    legacy.chmod(0o600)
-    put_line = Audit._put_line
-    def fail_after_write(self, sequence, line, generation=None):
-        put_line(self, sequence, line, generation)
-        raise OSError("interrupted migration")
-    with monkeypatch.context() as patch:
-        patch.setattr(Audit, "_put_line", fail_after_write)
-        with pytest.raises(OSError, match="interrupted"):
-            Audit(store)
-    assert legacy.read_bytes() == original
-    assert not (tmp_path / "activity-records.current").exists()
-    assert len(Audit(Store(tmp_path)).records()) == 1
-    assert not legacy.exists()
+    audit.HELD_LIMIT = 3
+    for number in range(5):
+        audit.write("sign_in_failed", {}, {"number": number})
+    assert not list(audit.path.rglob("*.audit"))
+    store.use_keys([TEST_KEY])
+    audit.open()
+    records = audit.records()
+    assert [r["kind"] for r in records] == ["sign_in_failed"] * 3 + ["activity_not_recorded"]
+    assert records[-1]["data"]["count"] == 2
 
 
 def test_session_index_avoids_full_scan_and_tracks_new_records(tmp_path, monkeypatch):
-    audit = Audit(Store(tmp_path))
+    audit = Audit(open_store(tmp_path))
     audit.write("access_requested", {"grant": "g1", "purpose": "One"})
     audit.write("access_requested", {"grant": "g2", "purpose": "Two"})
     version = audit.grant_version("g1")
-    monkeypatch.setattr(audit, "_read_generation", lambda generation: pytest.fail("unexpected full audit scan"))
+    monkeypatch.setattr(audit, "_scan", lambda: pytest.fail("unexpected full audit scan"))
     assert [record["sequence"] for record in audit.session("g1")] == [1]
     assert {item["grant"] for item in audit.log_summaries()} == {"g1", "g2"}
     audit.write("terminal_output", {"grant": "g1"}, {"base64": "YWJj"})
@@ -104,7 +94,7 @@ def test_session_index_avoids_full_scan_and_tracks_new_records(tmp_path, monkeyp
 
 def test_activity_folder_move_preserves_chain_and_rejects_nonempty_target(tmp_path):
     root = tmp_path / "data"
-    audit = Audit(Store(root))
+    audit = Audit(open_store(root))
     audit.write("access_requested", {"grant": "g1"}, {"purpose": "Preserve this"})
     audit.write("terminal_output", {"grant": "g1"}, {"base64": "YWJj"})
     original = audit.path
@@ -122,35 +112,30 @@ def test_activity_folder_move_preserves_chain_and_rejects_nonempty_target(tmp_pa
     assert settings == {"directory": str(destination), "retention_days": 30}
     assert not original.exists()
     assert len(audit.session("g1")) == 2
-    reopened = Audit(Store(root))
+    reopened = Audit(open_store(root))
     assert reopened.path == destination
     assert [record["kind"] for record in reopened.session("g1")] == ["access_requested", "terminal_output"]
     reopened.write("session_closed", {"grant": "g1"}, {})
-    assert len(Audit(Store(root)).session("g1")) == 3
+    assert len(Audit(open_store(root)).session("g1")) == 3
 
 
 def test_failed_activity_move_keeps_original_records(tmp_path, monkeypatch):
     root = tmp_path / "data"
-    audit = Audit(Store(root))
+    audit = Audit(open_store(root))
     audit.write("access_requested", {"grant": "g1"}, {})
     original = audit.path
-    read_generation = audit._read_generation
-
-    def fail_verification(generation):
-        if audit.path != original:
-            raise ValueError("Copied activity failed verification")
-        return read_generation(generation)
-
-    monkeypatch.setattr(audit, "_read_generation", fail_verification)
+    fingerprints = audit._fingerprints
+    monkeypatch.setattr(audit, "_fingerprints",
+                        lambda folder: fingerprints(folder) if folder == original else {"changed": "copy"})
     with pytest.raises(ValueError, match="verification"):
         audit.update_settings(str(tmp_path / "new-records"), 30)
     assert audit.path == original
     assert len(audit.session("g1")) == 1
-    assert Audit(Store(root)).path == original
+    assert Audit(open_store(root)).path == original
 
 
 def test_activity_retention_keeps_complete_recent_and_active_sessions(tmp_path, monkeypatch):
-    audit = Audit(Store(tmp_path))
+    audit = Audit(open_store(tmp_path))
     audit.update_settings(str(audit.path), 30)
     now = datetime.now(timezone.utc)
     old = (now - timedelta(days=40)).isoformat()
@@ -170,28 +155,29 @@ def test_activity_retention_keeps_complete_recent_and_active_sessions(tmp_path, 
     assert len(audit.session("recent")) == 2
     assert len(audit.session("active")) == 1
     assert "old_setting" not in [record["kind"] for record in audit.records()]
-    assert [record["sequence"] for record in audit.records()] == list(range(1, audit.sequence + 1))
+    applied = audit.records()[-1]
+    assert applied["kind"] == "activity_retention_applied" and applied["data"]["records_deleted"] == 2
     assert audit.prune({"active"}, now=now) == set()
-    assert [record["kind"] for record in Audit(Store(tmp_path)).session("recent")] == ["access_requested", "session_closed"]
+    assert [record["kind"] for record in Audit(open_store(tmp_path)).session("recent")] == ["access_requested", "session_closed"]
 
 
 def test_activity_retention_skips_full_scan_when_nothing_is_due(tmp_path, monkeypatch):
-    audit = Audit(Store(tmp_path))
+    audit = Audit(open_store(tmp_path))
     audit.update_settings(str(audit.path), 30)
     audit.write("access_requested", {"grant": "recent"}, {})
-    monkeypatch.setattr(audit, "_read_generation", lambda _generation: pytest.fail("unexpected full audit scan"))
+    monkeypatch.setattr(audit, "_scan", lambda: pytest.fail("unexpected full audit scan"))
     assert audit.prune() == set()
 
 
 def test_agent_tokens_are_distinct_and_concealed(tmp_path):
-    store = Store(tmp_path)
+    store = open_store(tmp_path)
     first, token = store.create_agent("Test agent")
     second, other = store.create_agent("Another agent")
     assert token != other
     assert store.agent_for_token(token)["id"] == first["id"]
     with pytest.raises(KeyError):
         store.agent_for_token("invalid")
-    assert token not in (tmp_path / "agents.json").read_text()
+    assert token not in store.path("agents.json").read_text()
     config = store.agent_config(first["id"], "https://hilait.example.com/")
     assert config["bridge"]["mcpServers"]["hilait"]["env"]["HILAIT_AGENT_TOKEN"] == token
     # The local bridge config names the server; without it the bridge would try 127.0.0.1.

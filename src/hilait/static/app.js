@@ -8,9 +8,10 @@
   const fileAccessDescription = scope => ({None:'Off — SSH commands remain available',Remote:'Remote files on this machine',LocalTransfers:'Remote files plus copies through a transfer folder Hilait creates for this agent and machine (Settings → File transfers)'})[scope] || scope;
   let token = sessionStorage.getItem('hilait-token') || '';
   const fragment = new URLSearchParams(location.hash.slice(1));
-  if (fragment.get('token')) { token = fragment.get('token'); sessionStorage.setItem('hilait-token', token); }
+  // One-time link that adds a passkey: the first one (#setup=) or another (#add=).
+  const linkToken = fragment.get('setup') || fragment.get('add') || '';
   // Notification links such as /#settings=agents open a settings tab after sign-in.
-  let pendingSettingsTab = ['agents','authorizations','updates'].includes(fragment.get('settings')) ? fragment.get('settings') : null;
+  let pendingSettingsTab = ['agents','authorizations','updates','passkeys','backup'].includes(fragment.get('settings')) ? fragment.get('settings') : null;
   if (location.hash) history.replaceState(null, '', location.pathname);
   let state = null, selectedProfile = null, selectedSession = null, terminal = null, terminalSocket = null, eventsSocket = null, currentFile = null, currentFilePath = '/', contextMenu = null;
   const authorizationFilters = {agent: '', machine: ''};
@@ -23,10 +24,10 @@
     return rawApi(path, method, await window.HilaitPasskey.attach(path, method, body, rawApi));
   }
   async function rawApi(path, method = 'GET', body) {
-    const headers = {...(path.startsWith('/api/auth/') ? {} : {'Authorization': 'Bearer ' + token}), ...(body === undefined ? {} : {'Content-Type': 'application/json'})};
+    const headers = {...(token ? {'Authorization': 'Bearer ' + token} : {}), ...(body === undefined ? {} : {'Content-Type': 'application/json'})};
     const response = await fetch(path, {method, headers, body: body === undefined ? undefined : JSON.stringify(body)});
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) { const error = new Error(data.error || data.detail?.message || data.detail || `Request failed (${response.status})`); error.details = data; throw error; }
+    if (!response.ok) { const error = new Error(data.error || data.detail?.message || data.detail || `Request failed (${response.status})`); error.details = data; error.status = response.status; throw error; }
     return data;
   }
   async function refresh() { state = await api('/api/state'); if (selectedProfile && !state.profiles.some(p => p.id === selectedProfile)) selectedProfile = null; if (selectedSession && !state.sessions.some(s => s.id === selectedSession)) selectedSession = null; render(); }
@@ -64,14 +65,11 @@
     if (requestForm && !state.grants.some(grant => grant.access === requestForm.dataset.access && grant.state === 'Pending')) closeModal();
     renderPendingRequests();
     const hasProfiles = state.profiles.length > 0;
-    const ready = state.otpEnabled;
-    $('#new-profile').disabled = !ready;
-    $('#new-profile').title = ready ? 'New connection' : 'Set up an authenticator first';
-    $('#welcome-title').textContent = !ready ? 'Set up an authenticator first' : hasProfiles ? (touch() ? 'Tap a machine to connect' : 'Double-click a machine to connect') : 'Add a connection';
-    $('#welcome-copy').textContent = ready ? 'Save a machine to start a terminal session.' : 'Your saved connections will be encrypted with its key.';
-    $('#welcome-copy').classList.toggle('hidden', ready && hasProfiles);
-    $('#welcome-new').textContent = ready ? 'New connection' : 'Set up authenticator';
-    $('#welcome-new').classList.toggle('hidden', ready && hasProfiles);
+    $('#welcome-title').textContent = hasProfiles ? (touch() ? 'Tap a machine to connect' : 'Double-click a machine to connect') : 'Add a connection';
+    $('#welcome-copy').classList.toggle('hidden', hasProfiles);
+    $('#welcome-new').classList.toggle('hidden', hasProfiles);
+    $('#welcome-restore').classList.toggle('hidden', !state.canRestore);
+    $('#backup-notice').classList.toggle('hidden', state.passkeys !== 1);
   }
   function renderMachines() {
     const list = $('#machine-list'); list.innerHTML = '';
@@ -156,18 +154,14 @@
     if (!$('#files-pane').classList.contains('hidden')) loadFiles();
   }
   // Generated sudo passwords are known only to Hilait, so it types them for you at sudo's prompt
-  // (after a passkey or authenticator check). The password never reaches the browser.
+  // (after a passkey check). The password never reaches the browser.
   async function typeSudoPassword() {
     const sessionId = selectedSession;
     try {
       const status = await api(`/api/sessions/${encodeURIComponent(sessionId)}/sudo-password`);
       if (!status.available) throw new Error(status.reason);
       if (!status.prompt) throw new Error('Run the command with sudo first, then press Sudo password while it asks for the password.');
-      const send = async extra => { await api(`/api/sessions/${encodeURIComponent(sessionId)}/sudo-password`, 'POST', extra); toast('Sudo password typed'); terminal?.focus(); };
-      if (status.confirm !== 'code') return await send({});
-      openModal(head('Type the sudo password', 'Enter a current authenticator code. Hilait then types this account’s saved sudo password at the prompt; it is never shown.') + `<form id="sudo-password-form"><label>Authenticator code<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label><div class="actions"><button type="submit" class="primary">Type password</button></div></form>`, true);
-      const form = $('#sudo-password-form'); form.code.focus();
-      form.onsubmit = event => { event.preventDefault(); action(async () => { await send({code: form.code.value}); closeModal(); }); };
+      await api(`/api/sessions/${encodeURIComponent(sessionId)}/sudo-password`, 'POST', {}); toast('Sudo password typed'); terminal?.focus();
     } catch (error) { toast(error.message, true); }
   }
   async function openTerminal(sessionId) {
@@ -180,7 +174,7 @@
     const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/terminal/${sessionId}`;
     const socket = new WebSocket(url); terminalSocket = socket;
     socket.onopen = () => { socket.send(JSON.stringify({type:'auth', token})); current.fit(); current.focus(); socket.send(JSON.stringify({type:'resize', columns:current.columns(), rows:current.rows()})); };
-    socket.onmessage = event => { if (terminal !== current) return; const item = JSON.parse(event.data); if (item.type === 'output') current.write(item.base64); else if (item.type === 'screen_request') socket.send(JSON.stringify({type:'screen_response', id:item.id, screen:current.screen()})); else if (item.type === 'closed') refresh(); };
+    socket.onmessage = event => { if (terminal !== current) return; const item = JSON.parse(event.data); if (item.type === 'output') current.write(item.base64); else if (item.type === 'reset') current.write('G2M=')/* full terminal reset: the whole buffer follows */; else if (item.type === 'screen_request') socket.send(JSON.stringify({type:'screen_response', id:item.id, screen:current.screen()})); else if (item.type === 'closed') refresh(); };
     current.onInput = data => { if (socket.readyState === 1) socket.send(JSON.stringify({type:'input', text:data})); };
     current.onBinary = base64 => { if (socket.readyState === 1) socket.send(JSON.stringify({type:'input', base64})); };
     current.onResize = (columns, rows) => { if (socket.readyState === 1) socket.send(JSON.stringify({type:'resize', columns, rows})); };
@@ -288,7 +282,7 @@
   function showHostKey(details, retry) { openModal(head('Verify server identity', `Compare this fingerprint with a trusted source before connecting to ${details.host}.`) + `<div class="setting-row"><strong>Presented SHA-256 fingerprint</strong><div class="code">${escaped(details.fingerprint)}</div>${details.previous ? `<p class="error">This server key changed. Previously trusted: ${escaped(details.previous)}</p>` : '<p>This server has not been trusted before.</p>'}</div><div class="actions"><button data-close>Cancel</button><button id="trust-host" class="primary">Trust key and connect</button></div>`, true); $('#trust-host').onclick = () => action(async () => { await api('/api/hosts/trust', 'POST', {host:details.host, fingerprint:details.fingerprint}); closeModal(); await retry(); }); }
 
   function profileDialog(profile) {
-    if (!state?.otpEnabled) { if (state) settings('otp'); return; }
+    if (!state) return;
     const existing = !!profile; const p = profile || {};
     const agentChoices=(ids)=>state.agents.filter(a=>a.active).map(a=>`<label class="toggle setting-row">${escaped(a.name)}<input type="checkbox" value="${escaped(a.id)}" ${ids?.includes(a.id) ? 'checked' : ''}></label>`).join('') || '<small>No agents registered yet.</small>';
     openModal(head(existing ? 'Edit connection' : 'New connection') + `<form id="profile-form" novalidate>
@@ -365,7 +359,7 @@
     const updateTier = () => { const windows=form.platform.value==='windows'; if(windows) form.access_mode.value='legacy'; $('#account-setup').classList.toggle('hidden',windows); const tiered=form.access_mode.value==='tiered'; $('#primary-account-heading').textContent=tiered?'Normal SSH account':'SSH account'; $('#primary-agent-label').firstChild.textContent=tiered?'Agents allowed to request normal access':'Agents allowed to request this account'; $('#normal-confirm').classList.toggle('hidden',!tiered); $('#single-sudo').classList.toggle('hidden',tiered||windows); $('#elevated-fields').classList.toggle('hidden',!tiered); form.normal_unprivileged_confirmed.required=tiered; updateAuth(); };
     form.access_mode.onchange=updateTier; form.platform.onchange=updateTier; updateTier();
     form.username.oninput=()=>{if(p.username&&form.username.value!==p.username)form.normal_unprivileged_confirmed.checked=false;};
-    form.onsubmit = event => { event.preventDefault(); const invalid=[...form.elements].find(input=>input.willValidate&&!input.checkValidity()); if(invalid){showTab(invalid.closest('[data-connection-panel]')?.dataset.connectionPanel||'details');invalid.reportValidity();return;} const data = formData(form); data.id = p.id; data.port = Number(data.port); data.agent_idle_timeout_minutes = Number(data.agent_idle_timeout_minutes); data.allowed_agent_ids = data.agent_access === 'all' ? null : [...$('#agent-choices').querySelectorAll('input:checked')].map(el => el.value); data.elevated_allowed_agent_ids=[...$('#elevated-agent-choices').querySelectorAll('input:checked')].map(el=>el.value); data.normal_unprivileged_confirmed=form.normal_unprivileged_confirmed.checked; delete data.agent_access; for(const key of ['secret','sudo_secret','elevated_secret','elevated_sudo_secret'])if(!data[key])delete data[key]; action(async () => { for (const name of ['','elevated_']) { delete data[name+'private_key_file']; const file=form[name+'private_key_file'].files[0]; if (data[name+'auth_method']==='key' && data[name+'key_source']==='upload' && file) { if (file.size>32768) throw new Error('That file is too large to be an SSH private key.'); data[name+'private_key_upload']=await file.text(); } if (data[name+'generate_key']) data[name+'generate_key']=true; else delete data[name+'generate_key']; } const saved = await api('/api/profiles', 'POST', data); selectedProfile = saved.id; closeModal();
+    form.onsubmit = event => { event.preventDefault(); const invalid=[...form.elements].find(input=>input.willValidate&&!input.checkValidity()); if(invalid){showTab(invalid.closest('[data-connection-panel]')?.dataset.connectionPanel||'details');invalid.reportValidity();return;} const data = formData(form); data.id = p.id; data.port = Number(data.port); data.address_changed = existing && (data.host.trim() !== p.host || data.port !== (p.port || 22)) && (p.has_saved_secret || p.has_saved_sudo_secret || p.has_saved_elevated_secret || p.has_saved_elevated_sudo_secret); data.agent_idle_timeout_minutes = Number(data.agent_idle_timeout_minutes); data.allowed_agent_ids = data.agent_access === 'all' ? null : [...$('#agent-choices').querySelectorAll('input:checked')].map(el => el.value); data.elevated_allowed_agent_ids=[...$('#elevated-agent-choices').querySelectorAll('input:checked')].map(el=>el.value); data.normal_unprivileged_confirmed=form.normal_unprivileged_confirmed.checked; delete data.agent_access; for(const key of ['secret','sudo_secret','elevated_secret','elevated_sudo_secret'])if(!data[key])delete data[key]; action(async () => { for (const name of ['','elevated_']) { delete data[name+'private_key_file']; const file=form[name+'private_key_file'].files[0]; if (data[name+'auth_method']==='key' && data[name+'key_source']==='upload' && file) { if (file.size>32768) throw new Error('That file is too large to be an SSH private key.'); data[name+'private_key_upload']=await file.text(); } if (data[name+'generate_key']) data[name+'generate_key']=true; else delete data[name+'generate_key']; } const saved = await api('/api/profiles', 'POST', data); selectedProfile = saved.id; closeModal();
       // A key Hilait just generated still has to be installed on the machine: show how right away.
       for (const [account, before, after] of [['login', p.private_key_info, saved.private_key_info], ['elevated', p.elevated_private_key_info, saved.elevated_private_key_info]]) { if (after?.generated && after.fingerprint !== before?.fingerprint) { setupDialog(saved, account); break; } } }); };
     requestAnimationFrame(()=>form.querySelector('[name="name"]')?.focus());
@@ -412,7 +406,7 @@
   async function uploadFile(file) { if (!selectedSession) return; const path = currentFilePath.replace(/\/$/,'') + '/' + file.name; let offset = 0; if (file.size === 0) await api(`/api/sessions/${selectedSession}/files`, 'POST', {action:'write',path,base64:''}); while (offset < file.size) { const bytes = new Uint8Array(await file.slice(offset, offset + 262144).arrayBuffer()); let raw = ''; bytes.forEach(byte => raw += String.fromCharCode(byte)); await api(`/api/sessions/${selectedSession}/files`, 'POST', {action:'write',path,base64:btoa(raw),overwrite:offset > 0,offset}); offset += bytes.length; status(`Uploading ${file.name}: ${Math.round(offset/file.size*100)}%`); } await loadFiles(); status(`Uploaded ${file.name}`); }
   async function downloadFile() { if (!currentFile || currentFile.directory || !selectedSession) return; const path = currentFilePath.replace(/\/$/,'') + '/' + currentFile.name; const pieces = []; for(let offset=0;;){ const result = await api(`/api/sessions/${selectedSession}/files`, 'POST', {action:'read',path,offset,count:262144}); const bytes = Uint8Array.from(atob(result.base64), char=>char.charCodeAt(0)); pieces.push(bytes); offset+=bytes.length; if(bytes.length<262144)break; } const url=URL.createObjectURL(new Blob(pieces)); const a=document.createElement('a'); a.href=url; a.download=currentFile.name; a.click(); setTimeout(()=>URL.revokeObjectURL(url),5000); }
 
-  function settings(tab='agents') { openModal(head('Settings')+`<div class="settings-layout"><nav class="settings-nav" aria-label="Settings sections"><button data-tab="appearance">Appearance</button><button data-tab="agents">Agent Access</button><button data-tab="authorizations">Authorizations</button><button data-tab="review">Activity review</button><button data-tab="storage">Activity storage</button><button data-tab="transfers">File transfers</button><button data-tab="notifications">Notifications</button><button data-tab="otp">Authenticator</button><button data-tab="passkeys">Passkeys</button><button data-tab="updates">Updates</button></nav><div id="settings-content"></div></div>`, false, 'tall'); $('#modal .settings-nav').onclick = event => { const next=event.target.dataset.tab; if(next) settingsTab(next); }; settingsTab(tab); }
+  function settings(tab='agents') { openModal(head('Settings')+`<div class="settings-layout"><nav class="settings-nav" aria-label="Settings sections"><button data-tab="appearance">Appearance</button><button data-tab="agents">Agent Access</button><button data-tab="authorizations">Authorizations</button><button data-tab="review">Activity review</button><button data-tab="storage">Activity storage</button><button data-tab="transfers">File transfers</button><button data-tab="notifications">Notifications</button><button data-tab="passkeys">Passkeys</button><button data-tab="backup">Backup</button><button data-tab="updates">Updates</button></nav><div id="settings-content"></div></div>`, false, 'tall'); $('#modal .settings-nav').onclick = event => { const next=event.target.dataset.tab; if(next) settingsTab(next); }; settingsTab(tab); }
   function agentAccessSettings(box) {
     const requests=state.tokenRequests||[];
     const setup={mcpServers:{hilait:{command:'hilait',args:['mcp','--server',location.origin]}}};
@@ -458,8 +452,8 @@
       box.onclick=e=>{const button=e.target.closest('[data-extend],[data-file-access],[data-revoke]');if(!button)return;const id=button.dataset.extend||button.dataset.fileAccess||button.dataset.revoke;if(button.dataset.extend)extendAuthorizationDialog(id);else if(button.dataset.fileAccess)changeAuthorizationFileAccessDialog(id);else confirmDialog('Revoke authorization','This also ends the agent’s active access.', 'Revoke access',()=>api(`/api/authorizations/${id}/revoke`,'POST',{}),()=>settings('authorizations'));};
     }
     else if(tab==='passkeys'){passkeySettings();}
+    else if(tab==='backup'){backupSettings(box);}
     else if(tab==='updates'){updateSettings();}
-    else if(tab==='otp'){otpSettings();}
     else if(tab==='notifications'){notificationSettings();}
     else if(tab==='storage'){activityStorageSettings();}
     else if(tab==='transfers'){transferSettings(transferPath);}
@@ -506,7 +500,7 @@
     const select=form.version;select.value=defaultVersion;
     const describe=()=>{const r=releases.find(x=>x.version===select.value)||{},button=$('#update-submit');
       button.disabled=r.current||!data.updater||active;button.textContent=r.current?'Installed':r.newer?`Update to ${r.version}`:`Switch to ${r.version}`;button.classList.toggle('danger',!r.newer&&!r.current);button.classList.toggle('primary',!!r.newer);
-      $('#update-hint').textContent=!data.updater?'Finish the one-time setup above first.':r.current?'This version is already running.':!r.newer?(r.self_updating?'This is an older version. You can come back to a newer one here at any time.':'This older version has no Updates section. Returning to a newer version will need the command line on the server.'):'';
+      $('#update-hint').textContent=!data.updater?'Finish the one-time setup above first.':r.current?'This version is already running.':!r.newer?'This is an older version. You can come back to a newer one here at any time.':'';
       document.querySelectorAll('.release-card').forEach(card=>card.classList.toggle('selected',card.dataset.release===select.value));};
     select.onchange=()=>{const index=releases.findIndex(r=>r.version===select.value);if(index>=0&&Math.floor(index/RELEASE_PAGE)!==page)showPage(Math.floor(index/RELEASE_PAGE));describe();};describe();
     form.onsubmit=event=>{event.preventDefault();confirmUpdate(data,releases.find(x=>x.version===select.value));};
@@ -514,14 +508,13 @@
   function confirmUpdate(data,release){
     if(!release)return;const older=!release.newer;
     const losses=[data.open_sessions?`${data.open_sessions} open SSH session${data.open_sessions>1?'s':''} will close.`:'',data.active_grants?`${data.active_grants} active agent access grant${data.active_grants>1?'s':''} will end; agents must request access again.`:''].filter(Boolean);
-    openModal(head(older?`Switch to Hilait ${release.version}`:`Update Hilait to ${release.version}`)+`<form id="update-confirm"><p class="confirm-copy">Hilait will install ${escaped(release.version)} and restart. ${release.self_updating?'You stay signed in, and this page reconnects by itself.':'This version predates session hand-off, so you will sign in again after the restart.'}</p>
+    openModal(head(older?`Switch to Hilait ${release.version}`:`Update Hilait to ${release.version}`)+`<form id="update-confirm"><p class="confirm-copy">Hilait will install ${escaped(release.version)} and restart. Hilait is locked after the restart: sign in with your passkey to unlock it.</p>
       ${losses.length?`<ul class="update-losses">${losses.map(l=>`<li>${escaped(l)}</li>`).join('')}</ul>`:''}
-      ${data.confirm==='code'?field('Authenticator code','code','','text','required inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6"'):''}
-      ${data.confirm==='passkey'?'<p class="setting-hint">You will confirm with your passkey.</p>':''}
+      <p class="setting-hint">You will confirm with your passkey.</p>
       <div class="actions"><button type="button" data-close>Cancel</button><button type="submit" class="${older?'danger':'primary'}">Install and restart</button></div></form>`,true);
     const form=$('#update-confirm');form.querySelector('input')?.focus();
     form.onsubmit=async event=>{event.preventDefault();const submit=form.querySelector('[type=submit]');submit.disabled=true;
-      try{await api('/api/update','POST',{version:release.version,...(form.code?{code:form.code.value.trim()}:{})});closeModal();watchUpdate(release.version);}
+      try{await api('/api/update','POST',{version:release.version});closeModal();watchUpdate(release.version);}
       catch(error){submit.disabled=false;toast(error.message,true);}};
   }
   function updateOverlay(){let overlay=$('#update-overlay');if(!overlay){overlay=document.createElement('div');overlay.id='update-overlay';overlay.className='update-overlay';overlay.setAttribute('role','dialog');overlay.setAttribute('aria-modal','true');overlay.setAttribute('aria-labelledby','update-overlay-title');document.body.appendChild(overlay);}return overlay;}
@@ -734,43 +727,56 @@
     $('#ntfy-test').onclick=async()=>{try{await api('/api/notifications/ntfy/test','POST',{});toast('Test notification sent');}catch(error){toast(error.message,true);}};
     pushSection(box);
   }
+  // ---- Settings → Backup: one encrypted file, made and opened in the server's memory ----
+  function suggestPassphrase() {
+    // 30 random characters without look-alikes: almost 150 random bits.
+    const alphabet='abcdefghjkmnpqrstuvwxyz23456789x',bytes=crypto.getRandomValues(new Uint8Array(30));
+    return [...bytes].map((byte,i)=>(i&&i%5===0?'-':'')+alphabet[byte%32]).join('');
+  }
+  async function readError(response){const data=await response.json().catch(()=>({}));return new Error(data.error||data.detail||`Request failed (${response.status})`);}
+  function backupSettings(box) {
+    if(state.canRestore){
+      box.innerHTML=`<h3 class="settings-heading">Restore from a backup</h3><p class="setting-hint">Brings back the connections, credentials, agents, settings and activity log saved in a Hilait backup file. They are encrypted under this server's own passkeys. This is possible only on a new installation, before you add a connection or an agent.</p>
+        <form id="restore-form" class="form-grid"><label class="full">Backup file<input name="file" type="file" accept=".hilait" required></label>${field('Passphrase of the backup','passphrase','','password','required autocomplete="off" class="full"')}<p id="restore-error" class="form-error full hidden" role="alert"></p><div class="actions full"><button class="primary">Restore</button></div></form>`;
+      const form=$('#restore-form');form.onsubmit=async event=>{event.preventDefault();const button=form.querySelector('button'),error=$('#restore-error');button.disabled=true;button.textContent='Restoring…';error.classList.add('hidden');
+        try{const response=await fetch('/api/backup/restore',{method:'POST',headers:{Authorization:'Bearer '+token},body:new Blob([JSON.stringify({passphrase:form.passphrase.value})+'\n',form.file.files[0]])});
+          if(!response.ok)throw await readError(response);const done=await response.json();form.reset();closeModal();await refresh();toast(`Restored ${done.connections} connection${done.connections===1?'':'s'} and ${done.agents} agent${done.agents===1?'':'s'}`);}
+        catch(problem){error.textContent=problem.message;error.classList.remove('hidden');button.disabled=false;button.textContent='Restore';}};
+      return;
+    }
+    box.innerHTML=`<h3 class="settings-heading">Create a backup</h3><p class="setting-hint">One encrypted file with your connections, saved passwords and keys, agents, settings and activity log. Use it to set up Hilait again on a new server. Hilait keeps no copy: save the file somewhere safe, such as a USB drive.</p>
+      <p class="review-status"><strong>The passphrase protects everything in the file.</strong> Anyone who gets the file can guess at it offline, so make it long, and store it apart from the file. Without it the backup cannot be opened.</p>
+      <form id="backup-form" class="form-grid">${field('Passphrase (at least 20 characters)','passphrase','','text','required minlength="20" autocomplete="off" spellcheck="false" class="full"')}<div class="full"><button type="button" id="backup-suggest">Suggest a strong one</button></div>${field('Type it again','again','','text','required autocomplete="off" spellcheck="false" class="full"')}
+      <label class="toggle setting-row full">Include the activity log<input name="activity" type="checkbox" checked></label>
+      <p class="setting-hint full">Not included: your passkeys, files in the transfer folder, and private keys that a connection reads from a path on this server.</p><p id="backup-error" class="form-error full hidden" role="alert"></p><div class="actions full"><button type="submit" class="primary">Create backup</button></div></form>`;
+    const form=$('#backup-form');$('#backup-suggest').onclick=()=>{form.passphrase.value=suggestPassphrase();form.again.value='';toast('Write it down, then type it again below');form.again.focus();};
+    form.onsubmit=async event=>{event.preventDefault();const button=form.querySelector('[type=submit]'),error=$('#backup-error');error.classList.add('hidden');button.disabled=true;
+      try{if(form.passphrase.value!==form.again.value)throw new Error('The two passphrases are different.');
+        const body=await window.HilaitPasskey.attach('/api/backup','POST',{passphrase:form.passphrase.value,activity:form.activity.checked},rawApi);
+        const response=await fetch('/api/backup',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(body)});if(!response.ok)throw await readError(response);
+        const link=document.createElement('a');link.href=URL.createObjectURL(await response.blob());link.download=response.headers.get('Content-Disposition')?.match(/filename="([^"]+)"/)?.[1]||'hilait-backup.hilait';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),60000);form.reset();toast('Backup created');}
+      catch(problem){error.textContent=problem.message;error.classList.remove('hidden');}finally{button.disabled=false;}};
+  }
   async function passkeySettings() {
     const box=$('#settings-content');box.innerHTML='<p>Loading passkeys…</p>';
     let current;try{current=await api('/api/passkeys');}catch(error){box.innerHTML=`<p class="error">${escaped(error.message)}</p>`;return;}
     if(!box.isConnected||!$('#modal .settings-nav button[data-tab="passkeys"]')?.classList.contains('active'))return;
-    const here=location.origin===current.origin,policies={off:'Never',elevated:'Elevated access and sudo approvals',all:'Every approval'};
-    const codeField=`<label>Authenticator code<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label>`;
-    box.innerHTML=`<h3 class="settings-heading">Passkeys (fingerprint)</h3><p class="setting-hint">Require a passkey, such as your phone's or computer's fingerprint, before Hilait grants or widens agent access: approving requests, sudo, standing authorizations, wider file access, and agent tokens. Rejecting, pausing, and revoking never ask. Browsers allow passkeys only at an HTTPS domain name with a trusted certificate. If you lose every passkey, run <code>hilait passkeys reset</code> on the server.</p>
-      ${current.origin&&!here?`<p class="error">You are on ${escaped(location.origin)}. Open <a href="${escaped(current.origin)}">${escaped(current.origin)}</a> to add or use passkeys.</p>`:''}
-      <form id="passkey-settings-form" class="form-grid">${field('Hilait address','origin',current.origin||(location.protocol==='https:'?location.origin:''),'url','required placeholder="https://hilait.example.com" class="full"')}<label>Require a passkey for<select name="policy">${Object.entries(policies).map(([value,label])=>`<option value="${value}" ${current.policy===value?'selected':''}>${escaped(label)}</option>`).join('')}</select></label>${codeField}<p class="setting-hint full">Changing the address removes passkeys made for the old one.</p><div class="actions full"><button class="primary">Save</button></div></form>
-      <h3 class="settings-heading">Registered passkeys</h3><div class="setting-list">${current.passkeys.length?current.passkeys.map(item=>`<div class="setting-row"><div><strong>${escaped(item.name)}</strong><small>Added ${escaped(new Date(item.created_utc).toLocaleString())}${item.last_used_utc?` · last used ${escaped(new Date(item.last_used_utc).toLocaleString())}`:' · not used yet'}</small></div><button type="button" data-remove-passkey="${escaped(item.id)}" data-name="${escaped(item.name)}">Remove</button></div>`).join(''):'<p class="empty-message">No passkeys yet.</p>'}</div>
-      <form id="passkey-add-form" class="form-grid">${field('Name for this passkey','name','','text','required maxlength="60" placeholder="Pixel fingerprint"')}${codeField}<div class="actions full"><button class="primary" ${current.origin&&here&&window.HilaitPasskey.supported()?'':'disabled'}>Add passkey on this device</button></div></form>`;
-    const settingsForm=$('#passkey-settings-form');
-    settingsForm.onsubmit=async e=>{e.preventDefault();try{await api('/api/passkeys/settings','PUT',{origin:settingsForm.origin.value.trim(),policy:settingsForm.policy.value,code:settingsForm.code.value});toast('Passkey settings saved');passkeySettings();}catch(error){toast(error.message,true);}};
-    const addForm=$('#passkey-add-form');
-    addForm.onsubmit=async e=>{e.preventDefault();const button=addForm.querySelector('button');button.disabled=true;try{const options=await api('/api/passkeys/register/options','POST',{name:addForm.name.value.trim(),code:addForm.code.value});const credential=await window.HilaitPasskey.create(options);await api('/api/passkeys/register','POST',{credential});toast('Passkey added');passkeySettings();}catch(error){toast(error.message,true);button.disabled=false;}};
-    box.querySelectorAll('[data-remove-passkey]').forEach(button=>button.onclick=()=>{
-      openModal(head('Remove '+button.dataset.name,'Enter a current authenticator code to remove this passkey.')+`<form id="passkey-remove-form">${codeField}<div class="actions"><button type="button" data-close>Cancel</button><button class="danger">Remove</button></div></form>`,true);
-      $('#passkey-remove-form').onsubmit=async e=>{e.preventDefault();try{await api(`/api/passkeys/${encodeURIComponent(button.dataset.removePasskey)}/delete`,'POST',{code:e.target.code.value});toast('Passkey removed');settings('passkeys');}catch(error){toast(error.message,true);}};});
-  }
-  async function otpSettings() {
-    const box=$('#settings-content');box.innerHTML='<p>Loading OTP settings…</p>';
-    let current;try{current=await api('/api/otp');}catch(error){box.innerHTML=`<p class="error">${escaped(error.message)}</p>`;return;}
-    if(!box.isConnected || !$('#modal .settings-nav button[data-tab="otp"]')?.classList.contains('active'))return;
-    if(current.pending){
-      const secret=current.secret.match(/.{1,4}/g).join(' ');
-      box.innerHTML=`<div class="setting-row otp-panel"><strong>Scan this code with Google Authenticator</strong><p>${current.enabled?'Replacing this key will permanently delete saved connections, trusted host keys, and machine authorizations when you activate it. Your current key remains active until then.':'Enter a code from the app to activate this key. Existing connections will be encrypted with it.'}</p><div class="otp-setup-grid"><img class="otp-qr" src="${escaped(current.qr)}" alt="Authenticator setup QR code"><div><p>Manual setup key</p><code class="otp-seed">${escaped(secret)}</code><form id="otp-confirm-form"><label>Six-digit code<input name="code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required></label><div class="actions"><button type="button" id="otp-cancel">Cancel setup</button><button class="primary">${current.enabled?'Replace key and delete connections':'Activate OTP'}</button></div></form></div></div></div>`;
-      $('#otp-confirm-form').onsubmit=async e=>{e.preventDefault();try{const result=await api('/api/otp/confirm','POST',{code:e.target.code.value});token=result.session;sessionStorage.setItem('hilait-token',token);eventStream();await refresh();await otpSettings();toast('OTP enabled');}catch(error){toast(error.message,true);}};
-      $('#otp-cancel').onclick=async()=>{try{await api('/api/otp/cancel','POST',{});await otpSettings();}catch(error){toast(error.message,true);}};
-    }else if(current.enabled){
-      box.innerHTML=`<div class="setting-row otp-panel"><strong>Authenticator is on</strong><p>A six-digit authenticator code opens the workspace. The admin token is not requested while OTP is enabled. Verified browser sessions last up to 12 hours and end when Hilait restarts.</p><form id="otp-manage-form"><label>Current authenticator code<input name="code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required></label><div class="actions"><button type="button" id="otp-replace">Replace authenticator</button><button type="button" id="otp-disable" class="danger">Turn off OTP</button></div></form></div>`;
-      const form=$('#otp-manage-form');
-      $('#otp-replace').onclick=()=>{if(!form.reportValidity())return;const code=form.code.value;confirmDialog('Replace authenticator','Activating the new key will permanently delete saved connections, trusted host keys, and machine authorizations. Disconnect active sessions first.','Replace authenticator',()=>api('/api/otp/setup','POST',{current_code:code}),()=>settings('otp'));};
-      $('#otp-disable').onclick=()=>{if(!form.reportValidity())return;const code=form.code.value;confirmDialog('Turn off authenticator','Saved connections, trusted host keys, and machine authorizations will be permanently deleted. The admin token will open Hilait afterward. Disconnect active sessions first.','Turn off OTP',async()=>{await api('/api/otp/disable','POST',{code});token='';sessionStorage.removeItem('hilait-token');eventsSocket?.close();},login,false);};
-    }else{
-      box.innerHTML=`<div class="setting-row otp-panel"><strong>Add an authenticator code</strong><p>Scan a locally generated QR code with Google Authenticator or another TOTP app. Once confirmed, a six-digit authenticator code will open Hilait instead of the admin token.</p><button id="otp-generate" class="primary">Generate OTP seed</button></div>`;
-      $('#otp-generate').onclick=async()=>{try{await api('/api/otp/setup','POST',{});await otpSettings();}catch(error){toast(error.message,true);}};
-    }
+    const policies={off:'Never',elevated:'Elevated access and sudo',all:'Every approval'},only=current.passkeys.length===1;
+    box.innerHTML=`<h3 class="settings-heading">Passkeys</h3><p class="setting-hint">Your passkeys are the only way into Hilait, and your saved data can be opened only with one of them. There is no recovery: if you lose them all, you set up Hilait again from scratch.</p>
+      ${only?'<p class="review-status" role="alert"><strong>You have only one passkey.</strong> Add a second one on another device or a security key now.</p>':''}
+      <div class="setting-list">${current.passkeys.map(item=>`<div class="setting-row"><div><strong>${escaped(item.name)}</strong><small>${escaped(item.origin)} · added ${escaped(new Date(item.created_utc).toLocaleString())}${item.last_used_utc?` · last used ${escaped(new Date(item.last_used_utc).toLocaleString())}`:''}</small></div>${only?'':`<div class="actions"><button class="danger" data-remove-passkey="${escaped(item.id)}" data-name="${escaped(item.name)}">Remove</button></div>`}</div>`).join('')}</div>
+      <div class="actions"><button id="passkey-add-here" class="primary">Add a passkey on this device</button><button id="passkey-add-elsewhere">Add from another device or address…</button></div>
+      <h3 class="settings-heading">Confirm approvals with a passkey</h3><p class="setting-hint">Adding or removing passkeys, updates, typing a sudo password and moving a machine that has saved passwords always ask. Rejecting, pausing, revoking and taking over never ask.</p>
+      <form id="passkey-policy-form" class="form-grid"><label>Ask for<select name="policy">${Object.entries(policies).map(([value,label])=>`<option value="${value}" ${value===current.policy?'selected':''}>${label}</option>`).join('')}</select></label><div class="actions full"><button class="primary">Save</button></div></form>`;
+    $('#passkey-policy-form').onsubmit=async e=>{e.preventDefault();try{await api('/api/passkeys/policy','PUT',{policy:e.target.policy.value});toast('Passkey settings saved');passkeySettings();}catch(error){toast(error.message,true);}};
+    const invite=async()=>(await api('/api/passkeys/invite','POST',{})).token;
+    $('#passkey-add-here').onclick=async()=>{try{showSetup(await invite(),false);}catch(error){toast(error.message,true);}};
+    $('#passkey-add-elsewhere').onclick=async()=>{try{const key=await invite();
+      openModal(head('Add a passkey elsewhere','Open this link on the other device, or at another address of this Hilait server.')+`<form id="passkey-link-form"><label>Hilait address<input name="address" type="url" value="${escaped(location.origin)}" required></label><div class="code config-snippet" id="passkey-link"></div><p class="setting-hint">The link works once, for 15 minutes. Anyone who opens it can add a passkey and get full access, so send it only to yourself.</p><div class="actions"><button type="button" data-close>Close</button><button class="primary">Copy link</button></div></form>`,true);
+      const form=$('#passkey-link-form'),show=()=>{$('#passkey-link').textContent=form.address.value.trim().replace(/\/+$/,'')+'/#add='+key;};show();form.address.oninput=show;
+      form.onsubmit=async e=>{e.preventDefault();try{await navigator.clipboard.writeText($('#passkey-link').textContent);toast('Link copied');}catch(error){toast(error.message,true);}};
+    }catch(error){toast(error.message,true);}};
+    box.querySelectorAll('[data-remove-passkey]').forEach(button=>button.onclick=()=>confirmDialog('Remove '+button.dataset.name,'It can no longer open Hilait, and every other browser is signed out. Confirm with a passkey you are keeping.','Remove passkey',()=>api(`/api/passkeys/${encodeURIComponent(button.dataset.removePasskey)}/delete`,'POST',{}),()=>settings('passkeys')));
   }
   function showConfig(config){
     const json=JSON.stringify({mcpServers:config.mcpServers},null,2),bridge=JSON.stringify(config.bridge,null,2);
@@ -815,7 +821,7 @@
   async function showLogs(){
     const logs=await api('/api/logs');
     const pending=logs.some(log=>log.needsReview);
-    openModal(head('Agent session logs')+`${pending?'<div class="actions"><button id="review-all" class="primary">Review all pending</button></div>':''}<div id="logs-list"></div>`, false, 'tall');
+    openModal(head('Agent session logs')+`${pending?'<div class="actions"><button id="review-all" class="primary">Review all pending</button></div>':''}${state.activityProblems?.length?`<div class="review-status" role="alert"><strong>Part of the activity log is damaged or missing.</strong><ul>${state.activityProblems.map(item=>`<li>${escaped(item)}</li>`).join('')}</ul></div>`:''}<div id="logs-list"></div>`, false, 'tall');
     if(pending)$('#review-all').onclick=()=>action(async()=>{await api('/api/review-all','POST',{});toast('Pending reviews started');});
     if(!logs.length){$('#logs-list').innerHTML='<p class="empty-message">No agent sessions recorded yet.</p>';return;}
     for(const log of logs){
@@ -997,13 +1003,41 @@
 // appears under Open sessions instead. Wider layouts keep following new sessions as before.
 const follow=(profile,session,label)=>{if(narrow()){if(session!==selectedSession)status(`${label} · see Open sessions`);return;}selectedProfile=profile;selectedSession=session;render();};
 if(data.type==='session_opened')follow(data.profile,data.session,'Session opened');if(data.type==='access'&&data.grant.state==='Approved'&&data.grant.session)follow(data.grant.profile,data.grant.session,`${data.grant.agent} connected to ${data.grant.connection}`);};socket.onclose=e=>{if(eventsSocket!==socket)return;if(e.code===4401){login();return;}setTimeout(()=>{if(token)eventStream();},2500);};}
-  async function login(){try{await refresh();$('#login').classList.add('hidden');$('#otp-login').classList.add('hidden');$('#workspace').classList.remove('hidden');eventStream();resumeUpdateWatch();if(pendingSettingsTab){const tab=pendingSettingsTab;pendingSettingsTab=null;settings(tab);}}catch(error){$('#workspace').classList.add('hidden');let otpEnabled=error.details?.detail?.code==='otp_required';if(!otpEnabled){try{otpEnabled=(await api('/api/auth/mode')).otp_enabled;}catch{}}if(otpEnabled){$('#login').classList.add('hidden');$('#otp-login').classList.remove('hidden');$('#otp-login-error').textContent='';let mode=null;try{mode=await api('/api/auth/mode');}catch{}const passkey=window.HilaitPasskey.offerSignIn(mode);$('#passkey-login').classList.toggle('hidden',!passkey);$('#otp-login-hint').textContent=passkey?'Or enter the code from your authenticator app.':'Enter the code from your authenticator app.';if(passkey)$('#passkey-login').focus();else $('#otp-login-code').focus();}else{$('#otp-login').classList.add('hidden');$('#login').classList.remove('hidden');$('#login-error').textContent=error.message;}}}
-  $('#login-button').onclick=()=>{token=$('#login-token').value.trim();sessionStorage.setItem('hilait-token',token);login();};$('#login-token').onkeydown=e=>{if(e.key==='Enter')$('#login-button').click();};
-  $('#passkey-login').onclick=async()=>{$('#otp-login-error').textContent='';const button=$('#passkey-login');button.disabled=true;try{token=await window.HilaitPasskey.signIn(rawApi);sessionStorage.setItem('hilait-token',token);await login();}catch(error){$('#otp-login-error').textContent=error.message;}finally{button.disabled=false;}};
-  $('#otp-login-form').onsubmit=async e=>{e.preventDefault();$('#otp-login-error').textContent='';try{const result=await api('/api/auth/verify','POST',{code:$('#otp-login-code').value});token=result.session;sessionStorage.setItem('hilait-token',token);$('#otp-login-code').value='';await login();}catch(error){$('#otp-login-error').textContent=error.message;$('#otp-login-code').select();}};
+  function showPage(name){for(const id of ['login','setup','workspace'])$('#'+id).classList.toggle('hidden',id!==name);}
+  // Sign-in page. Hilait is also unlocked here: after a restart its data cannot be read until a passkey is used.
+  async function showSignIn(message=''){
+    let mode=null;try{mode=await rawApi('/api/auth/mode');}catch(error){message=error.message;}
+    const here=mode?.origins.includes(location.origin),supported=window.HilaitPasskey.supported(),button=$('#passkey-login');
+    showPage('login');$('#login-error').textContent=message;button.classList.toggle('hidden',!(mode?.configured&&here&&supported));
+    if(!mode)return;
+    $('#login-title').textContent=!mode.configured?'Hilait is not set up yet':mode.locked?'Hilait is locked':'Sign in to Hilait';
+    $('#login-copy').textContent=!mode.configured?'Open the setup link that Hilait printed on the server when it started. It works for 15 minutes; restart Hilait to get a new one.':
+      !here?`Your passkeys work at ${mode.origins.join(' or ')}. Open Hilait there.`:!supported?window.HilaitPasskey.UNSUPPORTED:
+      mode.locked?'It restarted, so its data stays encrypted until you sign in with your passkey. Agents cannot connect until then.':'Use your passkey to continue.';
+    button.textContent=mode.locked?'Unlock with passkey':'Sign in with passkey';if(!button.classList.contains('hidden'))button.focus();
+  }
+  async function login(){
+    if(!token){await showSignIn();return;}
+    try{await refresh();showPage('workspace');eventStream();resumeUpdateWatch();if(pendingSettingsTab){const tab=pendingSettingsTab;pendingSettingsTab=null;settings(tab);}}
+    catch(error){await showSignIn(error.status===401||error.status===423?'':error.message);}
+  }
+  async function signedIn(session){token=session;sessionStorage.setItem('hilait-token',token);await login();}
+  $('#passkey-login').onclick=async()=>{$('#login-error').textContent='';const button=$('#passkey-login');button.disabled=true;try{await signedIn((await window.HilaitPasskey.signIn(rawApi)).session);}catch(error){$('#login-error').textContent=error.message;}finally{button.disabled=false;}};
+  // Creates a passkey with a one-time link token: the first one, or another for a server that is already set up.
+  function showSetup(key,first){
+    closeModal();showPage('setup');const form=$('#setup-form'),button=form.querySelector('[type=submit]');
+    $('#setup-title').textContent=first?'Create your passkey':'Add a passkey';
+    $('#setup-copy').textContent=first?`This is the only way into Hilait, and it encrypts everything you save. The passkey will work only at ${location.origin}, so continue only if this is the address you will always use. There is no recovery if you lose it, so add a second one right after.`:
+      `The new passkey will sign in and unlock Hilait at ${location.origin}.`;
+    $('#setup-name').value=deviceName();$('#setup-error').textContent=window.HilaitPasskey.supported()?'':window.HilaitPasskey.UNSUPPORTED;$('#setup-status').textContent='You will be asked for your fingerprint, face or PIN twice: to create the passkey and to test it.';
+    button.disabled=!window.HilaitPasskey.supported();$('#setup-name').focus();
+    form.onsubmit=async event=>{event.preventDefault();$('#setup-error').textContent='';button.disabled=true;
+      try{const result=await window.HilaitPasskey.add(rawApi,key,$('#setup-name').value,message=>{$('#setup-status').textContent=message;});await signedIn(result.session);toast('Passkey added');settings('passkeys');}
+      catch(error){$('#setup-error').textContent=error.message;button.disabled=false;}};
+  }
   $('#back-to-list').onclick=()=>{selectedSession=null;render();};
   $('#sign-out').onclick=async()=>{try{await rawApi('/api/auth/logout','POST',{});}catch{}sessionStorage.removeItem('hilait-token');token='';eventsSocket?.close();terminalSocket?.close();location.replace(location.pathname);};
-  $('#new-profile').onclick=()=>profileDialog();$('#welcome-new').onclick=()=>profileDialog();$('#open-settings').onclick=()=>settings();$('#open-logs').onclick=()=>action(showLogs);
+  $('#new-profile').onclick=()=>profileDialog();$('#welcome-new').onclick=()=>profileDialog();$('#open-settings').onclick=()=>settings();$('#open-logs').onclick=()=>action(showLogs);$('#backup-notice').onclick=()=>settings('passkeys');$('#welcome-restore').onclick=()=>settings('backup');
   $('#search-profiles').oninput=()=>state&&renderMachines();
   $('#terminal-close').onclick=()=>selectedSession&&disconnect(selectedSession);
   $('#sudo-password').onclick=typeSudoPassword;
@@ -1021,5 +1055,5 @@ if(data.type==='session_opened')follow(data.profile,data.session,'Session opened
   document.addEventListener('keydown',e=>{
     if(e.ctrlKey&&e.key.toLowerCase()==='n'&&$('#modal-backdrop').classList.contains('hidden')){e.preventDefault();profileDialog();}
   });
-  login();
+  if(linkToken)showSetup(linkToken,fragment.has('setup'));else login();
 })();

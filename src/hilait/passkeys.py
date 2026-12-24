@@ -1,19 +1,21 @@
-"""Passkey (WebAuthn) step-up verification for approvals.
+"""Passkeys (WebAuthn): the only way to sign in, unlock Hilait and confirm sensitive actions.
 
-When a policy is set, approving agent access asks the administrator to verify
-with a passkey that requires user verification, typically a fingerprint. Only
-the parts of WebAuthn Hilait needs are implemented here, on top of the
-`cryptography` package: attestation is not requested ("none"), and ES256,
-RS256, and Ed25519 credentials are accepted.
+Only the parts of WebAuthn Hilait needs are implemented here, on top of the `cryptography` package:
+attestation is not requested ("none"), user verification is always required, and ES256, RS256 and
+Ed25519 credentials are accepted. The PRF extension supplies the value that opens the vault.
 
-Each challenge is random, single-use, expires after two minutes, and is bound
-to the browser session, the action, and the target it was issued for.
+* **Adding a passkey** needs a one-time invitation: the setup link printed when nothing is configured, or
+  one created by the signed-in owner. The passkey is created, then used once, before it is saved.
+* **Sign-in challenges** are signed instead of stored, so flooding the public endpoint cannot push out
+  the owner's own challenge.
+* **Step-up challenges** are random, single-use, expire after two minutes, and are bound to the browser
+  session, the action, and the target.
 """
 
 from __future__ import annotations
 
-import base64
 import hashlib
+import hmac
 import ipaddress
 import json
 import secrets
@@ -26,31 +28,24 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
 
+from .encoding import b64url, unb64url
 from .storage import Audit, Store, utc_now
+from .vault import Vault, prf_value
 
-CREDENTIALS_FILE = "passkeys.json"
-SETTINGS_FILE = "passkey-settings.json"
+SETTINGS_FILE = "passkey-settings.enc"
 CHALLENGE_SECONDS = 120
+INVITE_SECONDS = 15 * 60
 MAX_PASSKEYS = 10
+FAILURES_RECORDED = 20  # failed sign-ins written to the activity log per hour; the rest are counted
 POLICIES = ("off", "elevated", "all")
-# Actions that grant or widen access. Rejecting, pausing, and revoking never ask.
-ACTIONS = {"grant_approve", "sudo_approve", "authorization_create", "authorization_extend",
-           "authorization_file_access", "agent_token_approve", "hilait_update", "sudo_password"}
+# Approvals ask for a passkey according to the policy. Rejecting, pausing, and revoking never ask.
+APPROVALS = {"grant_approve", "sudo_approve", "authorization_create", "authorization_extend",
+             "authorization_file_access", "agent_token_approve"}
+# These always ask: they expose credentials, change who can sign in, or replace the running code.
+ALWAYS = {"hilait_update", "sudo_password", "passkey_add", "passkey_delete", "passkey_policy", "connection_address",
+          "backup_create"}
 ALG_ES256, ALG_EDDSA, ALG_RS256 = -7, -8, -257
 FLAG_UP, FLAG_UV, FLAG_AT = 0x01, 0x04, 0x40
-
-
-def b64url(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
-
-
-def unb64url(value: str) -> bytes:
-    if not isinstance(value, str) or len(value) > 1_000_000:
-        raise ValueError("Invalid passkey data.")
-    try:
-        return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
-    except (ValueError, TypeError) as exc:
-        raise ValueError("Invalid passkey data.") from exc
 
 
 class _Cbor:
@@ -171,7 +166,7 @@ def _verify_signature(public_key, alg: int, signature: bytes, signed: bytes) -> 
         raise PermissionError("Passkey verification failed.") from exc
 
 
-def _origin_settings(origin: str) -> tuple[str, str]:
+def origin_settings(origin: str) -> tuple[str, str]:
     if not isinstance(origin, str) or len(origin) > 300:
         raise ValueError("Enter the HTTPS address you open Hilait at, such as https://hilait.example.com.")
     parts = urlsplit(origin.strip().rstrip("/"))
@@ -184,7 +179,8 @@ def _origin_settings(origin: str) -> tuple[str, str]:
     except ValueError:
         is_ip = False
     if is_ip:
-        raise ValueError("Passkeys need a domain name; browsers do not allow them on an IP address.")
+        raise ValueError("Passkeys need a domain name; browsers do not allow them on an IP address. Open Hilait at "
+                         "its domain, or at http://localhost on the server itself.")
     if parts.scheme != "https" and host != "localhost":
         raise ValueError("Passkeys need HTTPS with a trusted certificate.")
     if host != "localhost" and "." not in host:
@@ -196,240 +192,300 @@ def _origin_settings(origin: str) -> tuple[str, str]:
 class Passkeys:
     def __init__(self, store: Store, audit: Audit) -> None:
         self.store, self.audit = store, audit
+        self.vault = Vault(store)
         self.lock = threading.RLock()
         self.challenges: dict[str, dict] = {}
+        self.invites: dict[str, dict] = {}
+        self._login_secret = secrets.token_bytes(32)
+        self._used_logins: dict[str, float] = {}
+        self._failures: list[float] = []
+        self._failures_skipped = 0
 
-    # Settings and stored credentials.
-
-    def settings(self) -> dict:
-        saved = self.store.read_secure(SETTINGS_FILE, {})
-        policy = saved.get("policy", "off")
-        return {"origin": saved.get("origin", ""), "rp_id": saved.get("rp_id", ""),
-                "policy": policy if policy in POLICIES else "off"}
-
-    def credentials(self) -> list[dict]:
-        return self.store.read_secure(CREDENTIALS_FILE, [])
+    @property
+    def configured(self) -> bool:
+        return self.vault.configured
 
     def status(self) -> dict:
-        settings = self.settings()
-        return {**settings, "configured": bool(settings["origin"]),
-                "passkeys": [{"id": item["id"], "name": item["name"], "created_utc": item["created_utc"],
-                              "last_used_utc": item.get("last_used_utc")} for item in self.credentials()]}
+        return {"policy": self.policy(),
+                "passkeys": [{"id": item["id"], "name": item["name"], "origin": item["origin"],
+                              "created_utc": item["created_utc"], "last_used_utc": item.get("last_used_utc")}
+                             for item in self.vault.passkeys()]}
 
-    def update_settings(self, origin: str | None, policy: str) -> dict:
+    def origins(self) -> list[str]:
+        return sorted({item["origin"] for item in self.vault.passkeys()})
+
+    def policy(self) -> str:
+        policy = self.store.read_secure(SETTINGS_FILE, {}).get("policy", "elevated")
+        return policy if policy in POLICIES else "elevated"
+
+    def set_policy(self, policy: str) -> dict:
         if policy not in POLICIES:
             raise ValueError("Choose when to require a passkey.")
-        with self.lock:
-            current = self.settings()
-            if origin is not None and origin != "":
-                normalized, rp_id = _origin_settings(origin)
-            else:
-                normalized, rp_id = current["origin"], current["rp_id"]
-            if policy != "off" and not normalized:
-                raise ValueError("Set the Hilait address before requiring passkeys.")
-            changed_site = bool(current["rp_id"]) and rp_id != current["rp_id"]
-            if policy != "off" and (changed_site or not self.credentials()):
-                raise ValueError("Add a passkey for this address before requiring it.")
-            if changed_site:
-                # Passkeys are scoped to one domain; ones for the old domain cannot work.
-                self.store.write_secure(CREDENTIALS_FILE, [])
-            self.store.write_secure(SETTINGS_FILE, {"origin": normalized, "rp_id": rp_id, "policy": policy})
-            self.audit.write("passkey_settings_changed", {}, {"origin": normalized, "policy": policy,
-                                                             "passkeys_cleared": changed_site})
-            return self.status()
+        self.store.write_secure(SETTINGS_FILE, {"policy": policy})
+        self.audit.write("passkey_policy_changed", {}, {"policy": policy})
+        return self.status()
 
     def delete(self, credential_id: str) -> dict:
-        with self.lock:
-            items = self.credentials()
-            remaining = [item for item in items if item["id"] != credential_id]
-            if len(remaining) == len(items):
-                raise KeyError("Passkey not found.")
-            settings = self.settings()
-            if not remaining and settings["policy"] != "off":
-                raise ValueError("Turn off the passkey requirement before removing the last passkey.")
-            self.store.write_secure(CREDENTIALS_FILE, remaining)
-            self.audit.write("passkey_removed", {}, {"id": credential_id})
-            return self.status()
+        removed = self.vault.remove(credential_id)
+        self.audit.write("passkey_removed", {}, {"id": credential_id, "name": removed["name"]})
+        return self.status()
 
-    def reset(self) -> None:
-        """Recovery: forget every passkey and turn the requirement off (CLI only)."""
-        with self.lock:
-            settings = self.settings()
-            self.store.write_secure(CREDENTIALS_FILE, [])
-            self.store.write_secure(SETTINGS_FILE, {**{k: settings[k] for k in ("origin", "rp_id")}, "policy": "off"})
-            self.challenges.clear()
-            self.audit.write("passkeys_reset", {}, {})
-
-    # Challenges.
-
-    @staticmethod
-    def session_key(token: str) -> str:
-        return hashlib.sha256(token.encode()).hexdigest()
-
-    def _challenge(self, session: str, purpose: str, action: str = "", target: str = "", **extra) -> str:
+    # -- invitations: the only way to add a passkey -----------------------------------
+    def invite(self) -> dict:
+        """A one-time link token. The caller has checked that nothing is configured or that the owner confirmed."""
+        token = secrets.token_urlsafe(32)
         now = time.time()
         with self.lock:
-            for key in [key for key, item in self.challenges.items() if item["expires"] < now]:
-                del self.challenges[key]
-            if purpose == "login":
-                # Sign-in challenges are unauthenticated: keep only the newest few.
-                logins = sorted((item["expires"], key) for key, item in self.challenges.items()
-                                if item["purpose"] == "login")
-                for _, key in logins[:max(0, len(logins) - 19)]:
-                    del self.challenges[key]
-            elif len(self.challenges) > 200:
-                raise PermissionError("Too many passkey checks in progress. Try again shortly.")
-            challenge = b64url(secrets.token_bytes(32))
-            self.challenges[challenge] = {"session": session, "purpose": purpose, "action": action,
-                                          "target": target, "expires": now + CHALLENGE_SECONDS, **extra}
-            return challenge
+            self.invites = {key: item for key, item in self.invites.items() if item["expires"] > now}
+            self.invites[hashlib.sha256(token.encode()).hexdigest()] = {
+                "expires": now + INVITE_SECONDS, "first": not self.configured}
+        return {"token": token, "expires_in_seconds": INVITE_SECONDS}
 
-    def _consume(self, challenge: str, session: str, purpose: str, action: str = "", target: str = "") -> dict:
+    def _invited(self, token: str) -> tuple[str, dict]:
+        key = hashlib.sha256(str(token or "").encode()).hexdigest()
         with self.lock:
-            item = self.challenges.pop(challenge, None)
-        if (not item or item["expires"] < time.time() or item["session"] != session or item["purpose"] != purpose
-                or item["action"] != action or item["target"] != target):
-            raise PermissionError("Passkey check expired or does not match this action. Try again.")
-        return item
+            item = self.invites.get(key)
+            if not item or item["expires"] < time.time() or item["first"] == self.configured:
+                self.invites.pop(key, None)
+                raise PermissionError("This link has expired or was already used. " + (
+                    "Create a new one in Settings → Passkeys." if self.configured
+                    else "Restart Hilait on the server to get a new setup link."))
+        if not item["first"]:
+            self.store.cipher  # adding to a locked vault is impossible: say so before creating a passkey
+        return key, item
 
-    def _client_data(self, encoded: str, kind: str) -> tuple[dict, bytes]:
-        raw = unb64url(encoded)
-        try:
-            data = json.loads(raw)
-        except (ValueError, UnicodeDecodeError) as exc:
-            raise ValueError("Invalid passkey response.") from exc
-        settings = self.settings()
-        if not isinstance(data, dict) or data.get("type") != kind:
-            raise ValueError("Invalid passkey response.")
-        if data.get("origin") != settings["origin"]:
-            raise PermissionError(f"Passkeys work only at {settings['origin'] or 'the configured address'}.")
-        if data.get("crossOrigin") is True:
-            raise PermissionError("Passkey checks cannot come from another site.")
-        return data, raw
-
-    # Registration.
-
-    def registration_options(self, session: str, name: str) -> dict:
-        settings = self.settings()
-        if not settings["origin"]:
-            raise ValueError("Set the Hilait address first.")
-        name = (name or "").strip()
+    def register_options(self, token: str, origin: str, name: str) -> dict:
+        key, item = self._invited(token)
+        origin, rp_id = origin_settings(origin)
+        name = " ".join(str(name or "").split())
         if not 1 <= len(name) <= 60:
-            raise ValueError("Name the passkey, such as \"Pixel fingerprint\".")
-        if len(self.credentials()) >= MAX_PASSKEYS:
+            raise ValueError("Name the passkey, such as \"My phone\".")
+        existing = self.vault.passkeys()
+        if len(existing) >= MAX_PASSKEYS:
             raise ValueError(f"At most {MAX_PASSKEYS} passkeys can be registered.")
-        challenge = self._challenge(session, "register", name=name)
-        return {"challenge": challenge,
-                "rp": {"id": settings["rp_id"], "name": "Hilait"},
-                "user": {"id": b64url(hashlib.sha256(b"hilait-admin:" + settings["rp_id"].encode()).digest()[:16]),
-                         "name": "hilait-admin", "displayName": "Hilait administrator"},
+        with self.lock:
+            item.update(origin=origin, rp_id=rp_id, name=name, pending=None)
+        return {"challenge": self._challenge(key, "register"),
+                "rp": {"id": rp_id, "name": "Hilait"},
+                # A new user ID each time: password managers replace a passkey that has the same site and user ID.
+                "user": {"id": b64url(secrets.token_bytes(16)), "name": f"Hilait ({name})", "displayName": f"Hilait ({name})"},
                 "pubKeyCredParams": [{"type": "public-key", "alg": alg} for alg in (ALG_ES256, ALG_EDDSA, ALG_RS256)],
                 "timeout": CHALLENGE_SECONDS * 1000, "attestation": "none",
                 "authenticatorSelection": {"residentKey": "preferred", "userVerification": "required"},
-                "excludeCredentials": [{"type": "public-key", "id": item["id"]} for item in self.credentials()]}
+                "excludeCredentials": [{"type": "public-key", "id": entry["id"]} for entry in existing if entry["rp_id"] == rp_id],
+                "extensions": {"prf": {"eval": {"first": self.vault.salt()}}}}
 
-    def register(self, session: str, credential: dict) -> dict:
+    def register(self, token: str, credential: dict) -> dict:
+        """Check the new passkey and ask for it once more: only a real use proves that it can unlock Hilait."""
+        key, item = self._invited(token)
+        if not item.get("origin"):
+            raise PermissionError("Start adding the passkey again.")
         response = (credential or {}).get("response") or {}
-        client, _ = self._client_data(response.get("clientDataJSON", ""), "webauthn.create")
-        pending = self._consume(str(client.get("challenge", "")), session, "register")
+        client, _ = self._client_data(response.get("clientDataJSON", ""), "webauthn.create", item["origin"])
+        self._consume(str(client.get("challenge", "")), key, "register")
         attestation = cbor_decode(unb64url(response.get("attestationObject", "")))
         if not isinstance(attestation, dict) or not isinstance(attestation.get("authData"), bytes):
             raise ValueError("Invalid passkey response.")
         auth = parse_authenticator_data(attestation["authData"])
-        settings = self.settings()
-        if auth["rp_id_hash"] != hashlib.sha256(settings["rp_id"].encode()).digest():
-            raise PermissionError("This passkey was made for a different site.")
-        if not auth["flags"] & FLAG_UP or not auth["flags"] & FLAG_UV:
-            raise PermissionError("The passkey must verify you with a fingerprint, face, or device PIN.")
+        self._check_flags(auth, item["rp_id"])
         if "credential_id" not in auth:
             raise ValueError("Invalid passkey response.")
         public_key, alg = _public_key(auth["cose"])
         credential_id = b64url(auth["credential_id"])
         if credential.get("id") not in (None, credential_id):
             raise ValueError("Invalid passkey response.")
+        if any(entry["id"] == credential_id for entry in self.vault.passkeys()):
+            raise ValueError("This passkey is already registered.")
         der = public_key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
         with self.lock:
-            items = self.credentials()
-            if any(item["id"] == credential_id for item in items):
-                raise ValueError("This passkey is already registered.")
-            if len(items) >= MAX_PASSKEYS:
-                raise ValueError(f"At most {MAX_PASSKEYS} passkeys can be registered.")
-            items.append({"id": credential_id, "name": pending["name"], "alg": alg, "public_key": b64url(der),
-                          "sign_count": auth["sign_count"], "created_utc": utc_now(), "last_used_utc": None})
-            self.store.write_secure(CREDENTIALS_FILE, items)
-        self.audit.write("passkey_registered", {}, {"id": credential_id, "name": pending["name"]})
-        return self.status()
+            item["pending"] = {"id": credential_id, "name": item["name"], "alg": alg, "public_key": b64url(der),
+                               "origin": item["origin"], "rp_id": item["rp_id"], "sign_count": auth["sign_count"],
+                               "created_utc": utc_now(), "last_used_utc": None}
+        return self._request_options(self._challenge(key, "confirm"), item["rp_id"], [credential_id])
 
-    # Step-up verification.
+    def register_finish(self, token: str, assertion: dict, prf: str) -> dict:
+        key, item = self._invited(token)
+        pending = item.get("pending")
+        if not pending:
+            raise PermissionError("Start adding the passkey again.")
+        count = self._check_assertion(pending, assertion, lambda challenge: self._consume(challenge, key, "confirm"))
+        value = prf_value(prf)
+        with self.lock:
+            self._invited(token)  # still valid: two browsers may have opened the same link
+            self.vault.add({**pending, "sign_count": count, "last_used_utc": utc_now()}, value)
+            self.invites.pop(key, None)
+        self.audit.write("passkey_registered", {}, {"id": pending["id"], "name": pending["name"],
+                                                    "origin": pending["origin"], "first": item["first"]})
+        return pending
 
+    # -- challenges ---------------------------------------------------------------------
+    def _challenge(self, session: str, purpose: str, action: str = "", target: str = "") -> str:
+        now = time.time()
+        with self.lock:
+            self.challenges = {key: item for key, item in self.challenges.items() if item["expires"] >= now}
+            if len(self.challenges) > 200:
+                raise PermissionError("Too many passkey checks in progress. Try again shortly.")
+            challenge = b64url(secrets.token_bytes(32))
+            self.challenges[challenge] = {"session": session, "purpose": purpose, "action": action,
+                                          "target": target, "expires": now + CHALLENGE_SECONDS}
+            return challenge
+
+    def _consume(self, challenge: str, session: str, purpose: str, action: str = "", target: str = "") -> None:
+        with self.lock:
+            item = self.challenges.pop(challenge, None)
+        if (not item or item["expires"] < time.time() or item["session"] != session or item["purpose"] != purpose
+                or item["action"] != action or item["target"] != target):
+            raise PermissionError("Passkey check expired or does not match this action. Try again.")
+
+    def _login_mac(self, body: bytes) -> bytes:
+        return hmac.new(self._login_secret, b"login" + body, hashlib.sha256).digest()
+
+    def _check_login_challenge(self, challenge: str) -> None:
+        raw = unb64url(challenge)
+        body, mac = raw[:24], raw[24:]
+        if (len(raw) != 56 or not hmac.compare_digest(mac, self._login_mac(body))
+                or struct.unpack(">Q", body[:8])[0] < time.time() or challenge in self._used_logins):
+            raise PermissionError("Passkey check expired or does not match this action. Try again.")
+
+    @staticmethod
+    def _client_data(encoded: str, kind: str, origin: str) -> tuple[dict, bytes]:
+        raw = unb64url(encoded)
+        try:
+            data = json.loads(raw)
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ValueError("Invalid passkey response.") from exc
+        if not isinstance(data, dict) or data.get("type") != kind:
+            raise ValueError("Invalid passkey response.")
+        if data.get("origin") != origin:
+            raise PermissionError(f"This passkey works only at {origin}.")
+        if data.get("crossOrigin") is True:
+            raise PermissionError("Passkey checks cannot come from another site.")
+        return data, raw
+
+    @staticmethod
+    def _check_flags(auth: dict, rp_id: str) -> None:
+        if auth["rp_id_hash"] != hashlib.sha256(rp_id.encode()).digest():
+            raise PermissionError("This passkey was made for a different site.")
+        if not auth["flags"] & FLAG_UP or not auth["flags"] & FLAG_UV:
+            raise PermissionError("The passkey must verify you with a fingerprint, face, or device PIN.")
+
+    def _request_options(self, challenge: str, rp_id: str, ids: list[str], *, prf: bool = True) -> dict:
+        return {"challenge": challenge, "rpId": rp_id, "timeout": CHALLENGE_SECONDS * 1000,
+                "userVerification": "required", "allowCredentials": [{"type": "public-key", "id": item} for item in ids],
+                **({"extensions": {"prf": {"eval": {"first": self.vault.salt()}}}} if prf else {})}
+
+    def _check_assertion(self, passkey: dict, assertion: dict | None, check_challenge) -> int:
+        """Verify a passkey response against one stored passkey; returns its new signature counter."""
+        if not isinstance(assertion, dict) or not isinstance(assertion.get("response"), dict):
+            raise ValueError("Invalid passkey response.")
+        response = assertion["response"]
+        client, client_raw = self._client_data(response.get("clientDataJSON", ""), "webauthn.get", passkey["origin"])
+        check_challenge(str(client.get("challenge", "")))
+        if (assertion.get("id") or assertion.get("rawId")) != passkey["id"]:
+            raise PermissionError("This passkey is not registered with Hilait.")
+        auth_raw = unb64url(response.get("authenticatorData", ""))
+        auth = parse_authenticator_data(auth_raw)
+        self._check_flags(auth, passkey["rp_id"])
+        public_key = serialization.load_der_public_key(unb64url(passkey["public_key"]))
+        _verify_signature(public_key, passkey["alg"], unb64url(response.get("signature", "")),
+                          auth_raw + hashlib.sha256(client_raw).digest())
+        if (auth["sign_count"] or passkey["sign_count"]) and auth["sign_count"] <= passkey["sign_count"]:
+            raise PermissionError("Passkey counter went backwards; it may have been cloned.")
+        return auth["sign_count"]
+
+    def _stored(self, assertion: dict | None) -> dict:
+        wanted = (assertion or {}).get("id") if isinstance(assertion, dict) else None
+        stored = next((item for item in self.vault.passkeys() if item["id"] == wanted), None)
+        if stored is None:
+            raise PermissionError("This passkey is not registered with Hilait.")
+        return stored
+
+    # -- step-up verification ---------------------------------------------------------------
     def required(self, action: str, *, elevated: bool) -> bool:
-        if action not in ACTIONS:
+        if action in ALWAYS:
+            return True
+        if action not in APPROVALS:
             raise ValueError("Unknown passkey action.")
-        policy = self.settings()["policy"]
+        policy = self.policy()
         return policy == "all" or (policy == "elevated" and elevated)
 
-    def assertion_options(self, session: str, action: str, target: str, *, elevated: bool) -> dict:
+    def assertion_options(self, session: str, action: str, target: str, origin: str, *, elevated: bool) -> dict:
         if not self.required(action, elevated=elevated):
             return {"required": False}
-        settings, items = self.settings(), self.credentials()
-        if not items:
-            raise PermissionError("A passkey is required, but none is registered. Run `hilait passkeys reset` on the server.")
-        challenge = self._challenge(session, "assert", action, target or "")
-        return {"required": True, "options": {
-            "challenge": challenge, "rpId": settings["rp_id"], "timeout": CHALLENGE_SECONDS * 1000,
-            "userVerification": "required",
-            "allowCredentials": [{"type": "public-key", "id": item["id"]} for item in items]}}
+        rp_id, ids = self._here(origin)
+        return {"required": True, "options": self._request_options(
+            self._challenge(session, "assert", action, target or ""), rp_id, ids, prf=False)}
 
     def verify(self, session: str, action: str, target: str, assertion: dict | None, *, elevated: bool) -> None:
         """Raise unless the policy is satisfied for this action and target."""
         if not self.required(action, elevated=elevated):
             return
         if not isinstance(assertion, dict) or not isinstance(assertion.get("response"), dict):
-            raise PermissionError("Verify with your passkey (fingerprint) to approve this.")
-        name = self._check_assertion(session, "assert", action, target or "", assertion)
-        self.audit.write("passkey_verified", {}, {"action": action, "target": target, "passkey": name})
-
-    # Sign-in with a passkey instead of an authenticator code.
-
-    def login_available(self) -> bool:
-        return bool(self.settings()["origin"] and self.credentials())
-
-    def login_options(self) -> dict:
-        if not self.login_available():
-            raise ValueError("Passkey sign-in is not set up. Use your authenticator code.")
-        settings = self.settings()
-        return {"challenge": self._challenge("login", "login"), "rpId": settings["rp_id"],
-                "timeout": CHALLENGE_SECONDS * 1000, "userVerification": "required",
-                "allowCredentials": [{"type": "public-key", "id": item["id"]} for item in self.credentials()]}
-
-    def verify_login(self, assertion: dict | None) -> None:
-        if not isinstance(assertion, dict) or not isinstance(assertion.get("response"), dict):
-            raise ValueError("Invalid passkey response.")
-        name = self._check_assertion("login", "login", "", "", assertion)
-        self.audit.write("passkey_sign_in", {}, {"passkey": name})
-
-    def _check_assertion(self, session: str, purpose: str, action: str, target: str, assertion: dict) -> str:
-        response = assertion["response"]
-        client, client_raw = self._client_data(response.get("clientDataJSON", ""), "webauthn.get")
-        self._consume(str(client.get("challenge", "")), session, purpose, action, target)
-        credential_id = assertion.get("id") or assertion.get("rawId")
+            raise PermissionError("Verify with your passkey (fingerprint) to confirm this.")
         with self.lock:
-            items = self.credentials()
-            stored = next((item for item in items if item["id"] == credential_id), None)
-            if not stored:
-                raise PermissionError("This passkey is not registered with Hilait.")
-            auth_raw = unb64url(response.get("authenticatorData", ""))
-            auth = parse_authenticator_data(auth_raw)
-            if auth["rp_id_hash"] != hashlib.sha256(self.settings()["rp_id"].encode()).digest():
-                raise PermissionError("This passkey was made for a different site.")
-            if not auth["flags"] & FLAG_UP or not auth["flags"] & FLAG_UV:
-                raise PermissionError("The passkey must verify you with a fingerprint, face, or device PIN.")
-            public_key = serialization.load_der_public_key(unb64url(stored["public_key"]))
-            _verify_signature(public_key, stored["alg"], unb64url(response.get("signature", "")),
-                              auth_raw + hashlib.sha256(client_raw).digest())
-            if auth["sign_count"] or stored["sign_count"]:
-                if auth["sign_count"] <= stored["sign_count"]:
-                    raise PermissionError("Passkey counter went backwards; it may have been cloned.")
-            stored["sign_count"], stored["last_used_utc"] = auth["sign_count"], utc_now()
-            self.store.write_secure(CREDENTIALS_FILE, items)
-        return stored["name"]
+            stored = self._stored(assertion)
+            count = self._check_assertion(stored, assertion,
+                                          lambda challenge: self._consume(challenge, session, "assert", action, target or ""))
+            if not self.vault.genuine(stored):
+                raise PermissionError("This passkey was not added by Hilait.")
+            self.vault.update(stored["id"], sign_count=count, last_used_utc=utc_now())
+        self.audit.write("passkey_verified", {}, {"action": action, "target": target, "passkey": stored["name"]})
+
+    # -- sign-in ------------------------------------------------------------------------------
+    def _here(self, origin: str) -> tuple[str, list[str]]:
+        items = [item for item in self.vault.passkeys() if item["origin"] == origin]
+        if not items:
+            known = " or ".join(self.origins())
+            raise PermissionError(f"No passkey is registered for this address. Open Hilait at {known}." if known
+                                  else "Hilait is not set up yet. Open the setup link printed on the server.")
+        return items[0]["rp_id"], [item["id"] for item in items]
+
+    def login_options(self, origin: str) -> dict:
+        rp_id, ids = self._here(origin)
+        body = struct.pack(">Q", int(time.time()) + CHALLENGE_SECONDS) + secrets.token_bytes(16)
+        return self._request_options(b64url(body + self._login_mac(body)), rp_id, ids)
+
+    def login(self, assertion: dict | None, prf: str) -> dict:
+        """Verify a sign-in and open the vault with it. Returns the passkey and whether this unlocked Hilait."""
+        with self.lock:
+            try:
+                stored = self._stored(assertion)
+                challenges = []
+                def check(challenge: str) -> None:
+                    self._check_login_challenge(challenge)
+                    challenges.append(challenge)
+                count = self._check_assertion(stored, assertion, check)
+            except (PermissionError, ValueError) as exc:
+                self._record_failure(str(exc))
+                raise
+            now = time.time()
+            self._used_logins = {key: expires for key, expires in self._used_logins.items() if expires > now}
+            self._used_logins[challenges[0]] = now + CHALLENGE_SECONDS
+            value = prf_value(prf)
+            was_locked = not self.store.unlocked
+            matches = self.vault.unlock(stored["id"], value)
+            if not self.store.unlocked:
+                raise PermissionError("Your passkey is correct, but on this device it gives a different unlock value. "
+                                      "Sign in once with another device or passkey, then try here again: Hilait will "
+                                      "remember this device.")
+            if not self.vault.genuine(stored):
+                if was_locked:
+                    self.vault.lock()
+                raise PermissionError("This passkey was not added by Hilait.")
+            if not matches:
+                self.vault.add_device(stored["id"], value)
+                self.audit.write("passkey_device_added", {}, {"passkey": stored["name"]})
+            self.vault.update(stored["id"], sign_count=count, last_used_utc=utc_now())
+        self.audit.write("signed_in", {}, {"passkey": stored["name"], "unlocked": was_locked})
+        return {"name": stored["name"], "unlocked": was_locked}
+
+    def _record_failure(self, reason: str) -> None:
+        # Anyone can send bad sign-ins, so only the first few each hour are written individually.
+        now = time.time()
+        self._failures = [moment for moment in self._failures if moment > now - 3600]
+        if len(self._failures) >= FAILURES_RECORDED:
+            self._failures_skipped += 1
+            return
+        self._failures.append(now)
+        skipped, self._failures_skipped = self._failures_skipped, 0
+        self.audit.write("sign_in_failed", {}, {"reason": reason, **({"others_not_recorded": skipped} if skipped else {})})

@@ -1,8 +1,6 @@
-import time
-
 import pytest
 
-from hilait.admin_auth import AdminAuth, totp
+from soft_authenticator import SoftAuthenticator, set_up
 
 
 def pytest_configure(config):
@@ -19,9 +17,15 @@ def reachable_machines(request, monkeypatch):
 
 
 @pytest.fixture
-def activate_otp():
+def unlock():
+    """Set up a runtime with a first passkey and return a signed-in session token.
+
+    Approvals do not ask for a passkey unless a test turns that on; `runtime.authenticator` is the passkey.
+    """
     def activate(runtime):
-        auth = runtime.auth if hasattr(runtime, "auth") else AdminAuth(runtime)
-        setup = auth.begin_setup()
-        return auth.confirm_setup(totp(setup["secret"], time.time()))
+        runtime.authenticator = SoftAuthenticator()
+        set_up(runtime.passkeys, runtime.authenticator)
+        runtime.load_unlocked()
+        runtime.passkeys.set_policy("off")
+        return runtime.auth.create()
     return activate

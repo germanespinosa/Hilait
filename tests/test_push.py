@@ -1,5 +1,4 @@
 """Browser (Web Push) notifications: subscription checks, RFC 8291 encryption, VAPID signing, delivery."""
-import base64
 import hashlib
 import hmac
 import json
@@ -81,10 +80,10 @@ def test_encryption_round_trips_like_a_browser():
         encrypt(b"x" * 5000, browser.public, browser.auth)
 
 
-async def test_subscribe_send_and_expire(tmp_path, activate_otp):
+async def test_subscribe_send_and_expire(tmp_path, unlock):
     app = create_app(tmp_path)
     runtime = app.state.runtime
-    headers = {"Authorization": "Bearer " + activate_otp(runtime)}
+    headers = {"Authorization": "Bearer " + unlock(runtime)}
     service = PushService()
     runtime.push.client_factory = service
     browser = Browser()
@@ -120,9 +119,9 @@ async def test_subscribe_send_and_expire(tmp_path, activate_otp):
     assert any(r["kind"] == "push_device_removed" for r in runtime.audit.records())
 
 
-async def test_pending_access_request_is_pushed(tmp_path, activate_otp):
+async def test_pending_access_request_is_pushed(tmp_path, unlock):
     runtime = create_app(tmp_path).state.runtime
-    activate_otp(runtime)
+    unlock(runtime)
     service = PushService()
     runtime.push.client_factory = service
     browser = Browser()
@@ -142,8 +141,9 @@ async def test_pending_access_request_is_pushed(tmp_path, activate_otp):
     assert sent and sent[-1]["data"]["kind"] == "access_request"
 
 
-async def test_review_alerts_are_not_repeated(tmp_path):
+async def test_review_alerts_are_not_repeated(tmp_path, unlock):
     runtime = create_app(tmp_path).state.runtime
+    unlock(runtime)
     service = PushService()
     runtime.push.client_factory = service
     runtime.push.subscribe(Browser().subscription())

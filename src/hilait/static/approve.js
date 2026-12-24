@@ -29,30 +29,24 @@
   }
 
   async function showLogin() {
-    let otpEnabled = false, mode = null;
-    try { mode = await api('/api/auth/mode'); otpEnabled = mode.otp_enabled; } catch (error) { $('#login-error').textContent = error.message; }
-    const passkey = otpEnabled && window.HilaitPasskey.offerSignIn(mode);
-    $('#passkey-login').classList.toggle('hidden', !passkey);
-    $('#login-description').textContent = passkey ? 'Or enter your six-digit authenticator code to review this request.' : otpEnabled ? 'Enter your six-digit authenticator code to review this request.' : 'Enter the admin token printed by hilait serve to review this request.';
-    $('#login-label').textContent = otpEnabled ? 'Authenticator code' : 'Admin token';
-    const input = $('#login-value');
-    input.type = otpEnabled ? 'text' : 'password';
-    input.inputMode = otpEnabled ? 'numeric' : 'text';
-    input.autocomplete = otpEnabled ? 'one-time-code' : 'off';
-    input.pattern = otpEnabled ? '[0-9]{6}' : '';
-    input.maxLength = otpEnabled ? 6 : 256;
-    $('#login-form').dataset.otp = otpEnabled ? 'true' : 'false';
+    let mode = null;
+    try { mode = await api('/api/auth/mode'); } catch (error) { $('#login-error').textContent = error.message; }
+    const ready = mode?.configured && mode.origins.includes(location.origin) && window.HilaitPasskey.supported();
+    $('#passkey-login').classList.toggle('hidden', !ready);
+    $('#login-description').textContent = !mode ? '' : !mode.configured ? 'Hilait is not set up yet.' :
+      ready ? (mode.locked ? 'Hilait restarted and is locked. Requests made before the restart are gone.' : 'Use your passkey to review this request.') :
+      `Your passkeys work at ${mode.origins.join(' or ')}. Open Hilait there.`;
     show('login');
-    (passkey ? $('#passkey-login') : input).focus();
+    if (ready) $('#passkey-login').focus();
   }
 
   $('#passkey-login').onclick = async () => {
     $('#login-error').textContent = '';
     $('#passkey-login').disabled = true;
     try {
-      token = await window.HilaitPasskey.signIn(rawApi);
+      token = (await window.HilaitPasskey.signIn(rawApi)).session;
       sessionStorage.setItem('hilait-token', token);
-      await load(true);
+      await load();
     } catch (error) { $('#login-error').textContent = error.message; }
     finally { $('#passkey-login').disabled = false; }
   };
@@ -80,30 +74,14 @@
     if (choice === 'reject') $('#deny').focus();
   }
 
-  async function load(fromLogin = false) {
+  async function load() {
     if (!/^[0-9a-f-]{36}$/i.test(grantId)) { show('loading'); $('#loading').textContent = 'Invalid request link.'; return; }
     try { showGrant(await api('/api/grants/' + grantId)); }
     catch (error) {
-      if (error.status === 401 || error.status === 403) {
-        await showLogin();
-        if (fromLogin) $('#login-error').textContent = 'That credential was not accepted.';
-      }
+      if (error.status === 401 || error.status === 423) await showLogin();
       else { show('loading'); $('#loading').textContent = error.message; }
     }
   }
-
-  $('#login-form').onsubmit = async event => {
-    event.preventDefault();
-    $('#login-error').textContent = '';
-    try {
-      if (event.currentTarget.dataset.otp === 'true') {
-        token = (await api('/api/auth/verify','POST',{code:$('#login-value').value})).session;
-      } else token = $('#login-value').value.trim();
-      sessionStorage.setItem('hilait-token', token);
-      $('#login-value').value = '';
-      await load(true);
-    } catch (error) { $('#login-error').textContent = error.message; }
-  };
 
   async function decide(action) {
     $('#decision-error').textContent = '';
@@ -130,7 +108,7 @@
         $('#fingerprint').textContent = pendingHost.fingerprint;
         $('#previous-key').textContent = pendingHost.previous ? 'Previously trusted: ' + pendingHost.previous : '';
         $('#host-key').classList.remove('hidden');
-      } else if (error.status === 401 || error.status === 403 && error.details?.detail?.code === 'otp_required') {
+      } else if (error.status === 401 || error.status === 423) {
         await showLogin();
       } else $('#decision-error').textContent = error.message;
     } finally { buttons.forEach(button => button.disabled = false); }

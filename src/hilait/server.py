@@ -7,8 +7,11 @@ import base64
 import json
 import logging
 import re
+import secrets
 import shlex
 import sys
+import threading
+import time
 import uuid
 from contextlib import asynccontextmanager
 from importlib.metadata import PackageNotFoundError, distribution
@@ -21,10 +24,9 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.routing import Route
 
-from . import __version__
-from .agents import (AGENT_WARNING, ELEVATED_WARNING, AgentRuntime, ENDED, SCOPES,
-                     login_profile, resolve_privilege)
-from .admin_auth import AdminAuth, RateLimitError
+from . import __version__, backup
+from .agents import AGENT_WARNING, ELEVATED_WARNING, ENDED, AgentRuntime, login_profile
+from .admin_auth import AdminAuth
 from .enrollment import AgentEnrollment
 from .files import FileService
 from .push import WebPush
@@ -33,7 +35,7 @@ from .review import AUTO_BATCH, ENDPOINTS, Reviewer
 from .keys import describe_private_key, generate_keypair
 from .setup_scripts import random_password, sha512_crypt, unix_script, windows_script
 from .sessions import HostKeyApprovalNeeded, SessionManager, SSHConnectionError
-from .storage import Audit, Store
+from .storage import Audit, LockedError, Store, utc_now
 from .passkeys import Passkeys
 from .remote_mcp import RemoteMCP
 from .security import SecurityMiddleware
@@ -63,7 +65,7 @@ def build_id() -> str:
 class Runtime:
     def __init__(self, root: Path | None = None) -> None:
         self.store = Store(root)
-        self.auth = AdminAuth(self.store)
+        self.auth = AdminAuth()
         self.audit = Audit(self.store)
         self.sessions = SessionManager(self.store, self.audit)
         self.files = FileService(self.sessions, self.audit)
@@ -74,13 +76,36 @@ class Runtime:
         self.ntfy = NtfyNotifier(self.store, self.audit)
         self.push = WebPush(self.store, self.audit)
         self.agents.on_pending = self.notify_pending
+        self.agents.on_ended = self.cancel_sudo
         self.reviewer = Reviewer(self.store, self.audit)
         self.sudo_requests: dict[str, tuple[dict, asyncio.Future]] = {}
         self.sudo_consents: set[str] = set()
-        self.updates = UpdateManager(self.store, self.auth, self.audit)
-        restored = self.updates.load_handoff()
-        if restored:
-            self.audit.write("hilait_update_sessions_restored", {}, {"sessions": restored, "version": __version__})
+        self.updates = UpdateManager(self.store, self.audit)
+        self.ready = False
+        self.unlocking = threading.Lock()
+
+    async def finish_unlock(self) -> None:
+        """Load everything that was unreadable before the passkey opened the vault."""
+        await asyncio.to_thread(self.load_unlocked)
+
+    def load_unlocked(self) -> None:
+        with self.unlocking:
+            if self.ready:
+                return
+            self.audit.open()
+            self.enrollment.load()
+            self.audit.write("unlocked", {}, {"version": __version__})
+            self.ready = True
+
+    def require_ready(self) -> None:
+        if not self.ready:
+            raise LockedError()
+
+    def cancel_sudo(self, grant) -> None:
+        """Access ended while a sudo request was waiting: nobody can approve it any more."""
+        for item, future in list(self.sudo_requests.values()):
+            if item["grant"] == grant.id and not future.done():
+                future.set_result({"approved": False})
 
     async def notify_pending(self, grant) -> None:
         """Pending access request: tell ntfy and every browser that turned notifications on."""
@@ -93,7 +118,7 @@ class Runtime:
         if self.audit.retention_days is not None:
             remaining = set(self.audit.grant_ids())
             for name, secure in (("reviews.enc", True), ("review-alerts.enc", True),
-                                 ("review-revocations.json", False)):
+                                 ("push-review-alerts.enc", True), ("review-revocations.json", False)):
                 records = self.store.read_secure(name, {}) if secure else self.store.read(name, {})
                 stale = (set(records) - remaining) | expired
                 if not stale.intersection(records):
@@ -109,6 +134,7 @@ class Runtime:
     def save_activity_settings(self, directory: str, retention_days: int | None,
                                reviewing: set[str] | None = None) -> dict:
         settings = self.audit.update_settings(directory, retention_days)
+        self.audit.write("activity_settings_changed", {}, settings)
         return {**settings, **self.prune_activity(reviewing)}
 
     def state(self) -> dict:
@@ -130,7 +156,9 @@ class Runtime:
             "authorizations": self.agents.active_authorizations(),
             "reviewSettings": self.reviewer.public_settings(),
             "sudoRequests": [data for data, _ in self.sudo_requests.values()],
-            "otpEnabled": self.auth.enabled(),
+            "passkeys": len(self.passkeys.vault.passkeys()),
+            "activityProblems": self.audit.problems,
+            "canRestore": backup.is_fresh(self.store),
         }
 
 
@@ -147,9 +175,13 @@ def create_app(root: Path | None = None) -> FastAPI:
         mcp_lifespan = remote_mcp.lifespan()
         await mcp_lifespan.__aenter__()
         idle = asyncio.create_task(runtime.agents.idle_loop())
+        restarted = (asyncio.create_task(runtime.push.notify_restarted())
+                     if runtime.passkeys.configured and not runtime.ready else None)
         async def automatic_reviews():
             while True:
                 await asyncio.sleep(30)
+                if not runtime.ready:
+                    continue
                 try:
                     await review_batch(limit=AUTO_BATCH, automatic=True)
                 except Exception:
@@ -166,6 +198,8 @@ def create_app(root: Path | None = None) -> FastAPI:
         retention = asyncio.create_task(activity_retention())
         yield
         idle.cancel()
+        if restarted:
+            restarted.cancel()
         reviews.cancel()
         retention.cancel()
         for session_id in list(runtime.sessions.sessions):
@@ -274,16 +308,17 @@ def create_app(root: Path | None = None) -> FastAPI:
 
     def admin(authorization: str | None = Header(default=None)) -> None:
         token = authorization[7:] if authorization and authorization.startswith("Bearer ") else ""
-        if runtime.auth.valid(token):
-            return
-        if runtime.auth.enabled() and runtime.auth.is_admin_token(token):
-            raise HTTPException(403, {"code": "otp_required", "message": "Enter your authenticator code."})
-        else:
-            raise HTTPException(401, "Enter the Hilait admin token to use this local server.")
+        if not runtime.auth.valid(token):
+            raise HTTPException(401, "Sign in with your passkey.")
+        runtime.require_ready()
 
     def admin_session(authorization: str | None = Header(default=None)) -> str:
         admin(authorization)
-        return runtime.passkeys.session_key(authorization[7:])
+        return runtime.auth.key(authorization[7:])
+
+    def page_origin(request: Request) -> str:
+        """The address the browser shows; passkeys are tied to it and check it again in the signed response."""
+        return request.headers.get("origin", "")
 
     def step_up_target(action: str, target: str) -> tuple[str, bool]:
         """Return the canonical target and whether the action is elevated."""
@@ -313,6 +348,8 @@ def create_app(root: Path | None = None) -> FastAPI:
             if not VERSION_PATTERN.fullmatch(target):
                 raise ValueError("Choose a version from the list.")
             return target, True  # changes the code that holds every credential
+        if action in {"passkey_add", "passkey_delete", "passkey_policy", "connection_address", "backup_create"}:
+            return target, True
         raise ValueError("Unknown passkey action.")
 
     def require_passkey(session: str, action: str, target: str, payload: dict) -> None:
@@ -325,7 +362,7 @@ def create_app(root: Path | None = None) -> FastAPI:
         try:
             return runtime.store.agent_for_token(authorization[7:])
         except KeyError:
-            raise HTTPException(403, "Agent token is invalid or revoked.")
+            raise HTTPException(403, "Agent token is invalid or revoked.") from None
 
     @app.exception_handler(HostKeyApprovalNeeded)
     async def host_key_handler(request: Request, exc: HostKeyApprovalNeeded):
@@ -336,13 +373,17 @@ def create_app(root: Path | None = None) -> FastAPI:
     async def ssh_connection_handler(request: Request, exc: SSHConnectionError):
         return JSONResponse(status_code=502, content={"error": str(exc)})
 
+    @app.exception_handler(LockedError)
+    async def locked_handler(request: Request, exc: LockedError):
+        return JSONResponse(status_code=423, content={"error": str(exc), "code": "locked"})
+
     @app.exception_handler(PermissionError)
     async def permission_handler(request: Request, exc: PermissionError):
         return JSONResponse(status_code=403, content={"error": str(exc)})
 
-    @app.exception_handler(RateLimitError)
-    async def otp_rate_handler(request: Request, exc: RateLimitError):
-        return JSONResponse(status_code=429, content={"error": str(exc)}, headers={"Retry-After": "300"})
+    @app.exception_handler(FileNotFoundError)
+    async def not_found_handler(request: Request, exc: FileNotFoundError):
+        return JSONResponse(status_code=404, content={"error": "That file or folder was not found."})
 
     @app.exception_handler(FileExistsError)
     async def exists_handler(request: Request, exc: FileExistsError):
@@ -381,11 +422,6 @@ def create_app(root: Path | None = None) -> FastAPI:
     async def health():
         return {"status": "ready", "version": __version__}
 
-    def update_confirmation() -> str:
-        if runtime.passkeys.required("hilait_update", elevated=True):
-            return "passkey"
-        return "code" if runtime.auth.enabled() else "none"
-
     @app.get("/api/update", dependencies=[Depends(admin)])
     async def update_overview(refresh: bool = False):
         error, releases = None, []
@@ -398,11 +434,10 @@ def create_app(root: Path | None = None) -> FastAPI:
             "current": __version__, "build": app.state.build, "error": error,
             "latest": releases[0]["version"] if releases else None,
             "releases": [{**r, "current": r["version"] == __version__,
-                          "newer": version_key(r["version"]) > current,
-                          "self_updating": version_key(r["version"]) >= version_key("0.1.59")} for r in releases],
+                          "newer": version_key(r["version"]) > current} for r in releases],
             "updater": runtime.updates.updater(), "supported": sys.platform.startswith("linux"),
             "setup_command": f"sudo {Path(sys.executable).with_name('hilait')} updater install",
-            "status": runtime.updates.status(), "confirm": update_confirmation(),
+            "status": runtime.updates.status(),
             "open_sessions": len(runtime.sessions.sessions),
             "active_grants": sum(1 for g in runtime.agents.grants.values() if g.state not in ENDED),
         }
@@ -414,12 +449,8 @@ def create_app(root: Path | None = None) -> FastAPI:
     @app.post("/api/update")
     async def request_update(payload: dict, session: str = Depends(admin_session)):
         version = str(payload.get("version", ""))
-        await runtime.updates.validate(version)  # before spending the passkey check or code
-        confirmation = update_confirmation()
-        if confirmation == "passkey":
-            require_passkey(session, "hilait_update", version, payload)
-        elif confirmation == "code":
-            runtime.auth.verify_code(str(payload.get("code", "")))
+        await runtime.updates.validate(version)  # before spending the passkey check
+        require_passkey(session, "hilait_update", version, payload)
         return await runtime.updates.request(version)
 
     def public_url(request: Request) -> str:
@@ -436,26 +467,43 @@ def create_app(root: Path | None = None) -> FastAPI:
                                "auth": "Authorization: Bearer <agent token>"},
                 "enrollment": {"request": "/api/agent-enrollment",
                                "status": "/api/agent-enrollment/{id}/status"},
-                "instructions": "Install the hilait package, add this MCP server, call request_agent_token with your name and reason, and poll agent_token_status until the OTP-signed-in administrator approves. Machine access needs separate approval."}
+                "instructions": "Install the hilait package, add this MCP server, call request_agent_token with your name and reason, and poll agent_token_status until the administrator approves. Machine access needs separate approval."}
 
     @app.get("/api/auth/mode")
     async def auth_mode(response: Response):
         response.headers["Cache-Control"] = "no-store"
-        available = runtime.auth.enabled() and runtime.passkeys.login_available()
-        return {"otp_enabled": runtime.auth.enabled(), "passkey": available,
-                "passkey_origin": runtime.passkeys.settings()["origin"] if available else ""}
+        return {"configured": runtime.passkeys.configured, "locked": not runtime.ready,
+                "origins": runtime.passkeys.origins()}
+
+    # Adding a passkey: public endpoints, but each step needs a one-time invitation token.
+    @app.post("/api/auth/register/options")
+    async def passkey_register_options(payload: dict, request: Request, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        return runtime.passkeys.register_options(payload.get("token"), page_origin(request), payload.get("name", ""))
+
+    @app.post("/api/auth/register")
+    async def passkey_register(payload: dict, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        return runtime.passkeys.register(payload.get("token"), payload.get("credential") or {})
+
+    @app.post("/api/auth/register/finish")
+    async def passkey_register_finish(payload: dict, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        runtime.passkeys.register_finish(payload.get("token"), payload.get("passkey"), payload.get("prf"))
+        await runtime.finish_unlock()
+        return {"session": runtime.auth.create()}
 
     @app.post("/api/auth/passkey/options")
-    async def passkey_login_options(response: Response):
+    async def passkey_login_options(request: Request, response: Response):
         response.headers["Cache-Control"] = "no-store"
-        if not runtime.auth.enabled():
-            raise ValueError("OTP is not configured.")
-        return runtime.passkeys.login_options()
+        return runtime.passkeys.login_options(page_origin(request))
 
     @app.post("/api/auth/passkey/verify")
     async def passkey_login(payload: dict, response: Response):
         response.headers["Cache-Control"] = "no-store"
-        return {"session": runtime.auth.passkey_session(lambda: runtime.passkeys.verify_login(payload.get("passkey")))}
+        result = runtime.passkeys.login(payload.get("passkey"), payload.get("prf"))
+        await runtime.finish_unlock()
+        return {"session": runtime.auth.create(), "unlocked": result["unlocked"]}
 
     @app.post("/api/auth/logout")
     async def logout(response: Response, authorization: str | None = Header(default=None)):
@@ -463,50 +511,6 @@ def create_app(root: Path | None = None) -> FastAPI:
         if authorization and authorization.startswith("Bearer "):
             runtime.auth.logout(authorization[7:])
         return {"signed_out": True}
-
-    @app.post("/api/auth/verify")
-    async def verify_admin_otp(payload: dict, response: Response):
-        response.headers["Cache-Control"] = "no-store"
-        return {"session": runtime.auth.verify_login(str(payload.get("code", "")))}
-
-    @app.get("/api/otp", dependencies=[Depends(admin)])
-    async def otp_status(response: Response):
-        response.headers["Cache-Control"] = "no-store"
-        return runtime.auth.status()
-
-    @app.post("/api/otp/setup", dependencies=[Depends(admin)])
-    async def otp_setup(payload: dict, response: Response):
-        response.headers["Cache-Control"] = "no-store"
-        return runtime.auth.begin_setup(str(payload.get("current_code", "")))
-
-    @app.post("/api/otp/confirm", dependencies=[Depends(admin)])
-    async def otp_confirm(payload: dict, response: Response):
-        response.headers["Cache-Control"] = "no-store"
-        if runtime.auth.enabled() and runtime.sessions.sessions:
-            raise ValueError("Disconnect all sessions before replacing the authenticator.")
-        session = runtime.auth.confirm_setup(str(payload.get("code", "")))
-        for grant in runtime.agents.grants.values():
-            if grant.state not in ENDED and grant.profile_id not in {p["id"] for p in runtime.store.profiles()}:
-                runtime.agents.change(grant, "Revoked", "Authenticator key replaced")
-        runtime.agents._notify({"type": "profiles"})
-        return {"session": session}
-
-    @app.post("/api/otp/cancel", dependencies=[Depends(admin)])
-    async def otp_cancel(response: Response):
-        response.headers["Cache-Control"] = "no-store"
-        runtime.auth.cancel_setup()
-        return runtime.auth.status()
-
-    @app.post("/api/otp/disable", dependencies=[Depends(admin)])
-    async def otp_disable(payload: dict):
-        if runtime.sessions.sessions:
-            raise ValueError("Disconnect all sessions before turning off the authenticator.")
-        runtime.auth.disable(str(payload.get("code", "")))
-        for grant in runtime.agents.grants.values():
-            if grant.state not in ENDED:
-                runtime.agents.change(grant, "Revoked", "Authenticator disabled")
-        runtime.agents._notify({"type": "profiles"})
-        return {"disabled": True}
 
     @app.get("/api/notifications/ntfy", dependencies=[Depends(admin)])
     async def ntfy_settings(response: Response):
@@ -559,37 +563,27 @@ def create_app(root: Path | None = None) -> FastAPI:
             raise ValueError("No sudo password is saved for this account.")
         return session, secret
 
-    def sudo_password_confirmation() -> str:
-        if runtime.passkeys.required("sudo_password", elevated=True):
-            return "passkey"
-        return "code" if runtime.auth.enabled() else "none"
-
     @app.get("/api/sessions/{session_id}/sudo-password", dependencies=[Depends(admin)])
     async def sudo_password_status(session_id: str):
         try:
             own_sudo_session(session_id)
         except (PermissionError, ValueError) as exc:
             return {"available": False, "reason": str(exc)}
-        return {"available": True, "confirm": sudo_password_confirmation(),
-                "prompt": runtime.sessions.waiting_for_password(session_id)}
+        return {"available": True, "prompt": runtime.sessions.waiting_for_password(session_id)}
 
     @app.post("/api/sessions/{session_id}/sudo-password")
-    async def type_sudo_password(session_id: str, payload: dict, session: str = Depends(admin)):
+    async def type_sudo_password(session_id: str, payload: dict, session: str = Depends(admin_session)):
         """Type the account's saved sudo password at the password prompt of your own session.
 
         The password is never shown to the browser; Hilait writes it to the terminal only while
-        a password prompt is waiting (so it is not echoed), after a passkey or authenticator code.
+        a password prompt is waiting (so it is not echoed), after a passkey check.
         """
         target, secret = own_sudo_session(session_id)
         if not runtime.sessions.waiting_for_password(session_id):
             raise ValueError("Run the command with sudo first, then use this while it asks for the password.")
-        confirmation = sudo_password_confirmation()
-        if confirmation == "passkey":
-            require_passkey(session, "sudo_password", session_id, payload)
-        elif confirmation == "code":
-            runtime.auth.verify_code(str(payload.get("code", "")))
+        require_passkey(session, "sudo_password", session_id, payload)
         await runtime.sessions.write(session_id, (runtime.store.decrypt(secret) + "\n").encode(), human=True)
-        runtime.audit.write("sudo_password_typed", target.context(), {"confirmation": confirmation})
+        runtime.audit.write("sudo_password_typed", target.context(), {})
         return {"typed": True}
 
     @app.get("/api/push", dependencies=[Depends(admin)])
@@ -620,8 +614,7 @@ def create_app(root: Path | None = None) -> FastAPI:
     @app.post("/api/agent-enrollment")
     async def request_agent_token(payload: dict, request: Request, response: Response):
         response.headers["Cache-Control"] = "no-store"
-        if not runtime.auth.enabled():
-            raise PermissionError("The Hilait admin must set up OTP before agents can enroll.")
+        runtime.require_ready()
         result = runtime.enrollment.create(str(payload.get("name", "")),
                                            str(payload.get("reason", "")),
                                            request.client.host if request.client else "unknown")
@@ -633,12 +626,11 @@ def create_app(root: Path | None = None) -> FastAPI:
     @app.post("/api/agent-enrollment/{request_id}/status")
     async def agent_token_status(request_id: uuid.UUID, payload: dict, response: Response):
         response.headers["Cache-Control"] = "no-store"
+        runtime.require_ready()
         return runtime.enrollment.status(str(request_id), str(payload.get("claim", "")))
 
     @app.post("/api/agent-enrollment/{request_id}/approve")
     async def approve_agent_token(request_id: uuid.UUID, payload: dict, session: str = Depends(admin_session)):
-        if not runtime.auth.enabled():
-            raise PermissionError("Sign in with OTP to approve agent tokens.")
         require_passkey(session, "agent_token_approve", str(request_id), payload)
         selected = set(payload.get("connection_ids", []))
         if not selected <= {profile["id"] for profile in runtime.store.profiles()}:
@@ -648,6 +640,7 @@ def create_app(root: Path | None = None) -> FastAPI:
         if not pending:
             raise ValueError("Pending token request not found.")
         entry, token = runtime.store.create_agent(pending["name"])
+        runtime.audit.write("agent_created", {"agentId": entry["id"]}, {"name": entry["name"], "from_request": str(request_id)})
         await agent_permissions(entry["id"], {"connection_ids": list(selected)})
         result = runtime.enrollment.decide(str(request_id), True, token)
         runtime.agents._notify({"type": "agent_token_approved"})
@@ -655,16 +648,12 @@ def create_app(root: Path | None = None) -> FastAPI:
 
     @app.post("/api/agent-enrollment/{request_id}/reject", dependencies=[Depends(admin)])
     async def reject_agent_token(request_id: uuid.UUID):
-        if not runtime.auth.enabled():
-            raise PermissionError("Sign in with OTP to reject agent tokens.")
         result = runtime.enrollment.decide(str(request_id), False)
         runtime.agents._notify({"type": "agent_token_denied"})
         return result
 
-    @app.post("/api/profiles", dependencies=[Depends(admin)])
-    async def save_profile(payload: dict):
-        if not runtime.auth.enabled():
-            raise PermissionError("Set up an authenticator before saving connections.")
+    @app.post("/api/profiles")
+    async def save_profile(payload: dict, session: str = Depends(admin_session)):
         name = str(payload.get("name", "")).strip()
         host = str(payload.get("host", "")).strip()
         username = str(payload.get("username", "")).strip()
@@ -674,6 +663,10 @@ def create_app(root: Path | None = None) -> FastAPI:
         profile_id = payload.get("id") or str(uuid.uuid4())
         profiles = runtime.store.profiles()
         old = next((profile for profile in profiles if profile["id"] == profile_id), {})
+        if old and (old["host"], int(old.get("port", 22))) != (host, port) and any(
+                old.get(key) for key in ("secret", "sudo_secret", "elevated_secret", "elevated_sudo_secret")):
+            # The saved passwords would be sent to the new address: a stolen browser session must not do that.
+            require_passkey(session, "connection_address", profile_id, payload)
         allowed = payload.get("allowed_agent_ids", old.get("allowed_agent_ids"))
         if allowed is not None and not isinstance(allowed, list):
             raise ValueError("Allowed agents must be a list or null for all agents.")
@@ -820,6 +813,11 @@ def create_app(root: Path | None = None) -> FastAPI:
         else:
             profiles.append(profile)
         runtime.store.save_profiles(profiles)
+        hidden = {"id", "credential_revisions"}
+        runtime.audit.write("connection_changed" if old else "connection_added",
+                            {"profile": profile_id, "connection": name},
+                            {"fields": sorted(key for key in profile if key not in hidden and profile[key] != old.get(key)),
+                             "host": host, "port": port})
         if old:
             def invalid(agent_id: str, tier: str) -> bool:
                 return (tier in changed_tiers
@@ -857,7 +855,9 @@ def create_app(root: Path | None = None) -> FastAPI:
         profiles = runtime.store.profiles()
         if not any(p["id"] == profile_id for p in profiles):
             raise KeyError("Connection not found.")
+        name = next(p["name"] for p in profiles if p["id"] == profile_id)
         runtime.store.save_profiles([p for p in profiles if p["id"] != profile_id])
+        runtime.audit.write("connection_deleted", {"profile": profile_id, "connection": name}, {})
         authorizations = runtime.agents.authorizations()
         for authorization in authorizations:
             if authorization["profile_id"] == profile_id:
@@ -876,8 +876,10 @@ def create_app(root: Path | None = None) -> FastAPI:
         if not endpoint.startswith("[") or not fingerprint.startswith("SHA256:"):
             raise ValueError("Invalid host key confirmation.")
         hosts = runtime.store.read("known-hosts.json", {})
+        previous = hosts.get(endpoint)
         hosts[endpoint] = fingerprint
         runtime.store.write("known-hosts.json", hosts)
+        runtime.audit.write("host_key_trusted", {}, {"host": endpoint, "fingerprint": fingerprint, "previous": previous})
         return {"trusted": endpoint}
 
     @app.post("/api/sessions", dependencies=[Depends(admin)])
@@ -899,14 +901,17 @@ def create_app(root: Path | None = None) -> FastAPI:
 
     @app.post("/api/sessions/{session_id}/copy", dependencies=[Depends(admin)])
     async def human_copy(session_id: str, payload: dict):
-        return await runtime.files.copy(session_id, payload["direction"], payload["path"],
-                                        payload["destination"], destination_id=payload.get("destinationSession"),
-                                        local_folder=payload.get("localFolder"))
+        # The server side of an upload or download is always the transfer folder, whatever the browser sends.
+        folder = (str(await asyncio.to_thread(runtime.transfers.existing_root))
+                  if payload["direction"] in {"upload", "download"} else None)
+        return await runtime.files.copy(session_id, payload["direction"], payload["path"], payload["destination"],
+                                        destination_id=payload.get("destinationSession"), local_folder=folder)
 
     @app.post("/api/agents", dependencies=[Depends(admin)])
     async def create_agent(payload: dict, request: Request, response: Response):
         response.headers["Cache-Control"] = "no-store"
         entry, token = runtime.store.create_agent(payload["name"])
+        runtime.audit.write("agent_created", {"agentId": entry["id"]}, {"name": entry["name"]})
         return {"agent": {k: v for k, v in entry.items() if k not in {"token", "token_hash"}},
                 "config": runtime.store.agent_config(entry["id"], public_url(request))}
 
@@ -956,6 +961,8 @@ def create_app(root: Path | None = None) -> FastAPI:
                 runtime.agents.change(grant, "Revoked", "Agent connection permission removed")
                 if grant.session_id and grant.session_id in runtime.sessions.sessions:
                     await runtime.sessions.close(grant.session_id, "Agent connection permission removed")
+        runtime.audit.write("agent_permissions_changed", {"agentId": agent_id},
+                            {"connections": sorted(selected), "elevated_connections": sorted(elevated)})
         return {"connection_ids": sorted(selected), "elevated_connection_ids": sorted(elevated)}
 
     @app.post("/api/agents/{agent_id}/revoke", dependencies=[Depends(admin)])
@@ -966,6 +973,7 @@ def create_app(root: Path | None = None) -> FastAPI:
             raise KeyError("Agent not found.")
         target["active"] = False
         runtime.store.write("agents.json", agents)
+        runtime.audit.write("agent_revoked", {"agentId": agent_id}, {"name": target["name"]})
         for grant in list(runtime.agents.grants.values()):
             if grant.agent_id == agent_id and grant.state not in ENDED:
                 runtime.agents.change(grant, "Revoked", "Agent token revoked")
@@ -984,6 +992,7 @@ def create_app(root: Path | None = None) -> FastAPI:
                 profile["allowed_agent_ids"] = [value for value in profile["allowed_agent_ids"] if value != agent_id]
             profile["elevated_allowed_agent_ids"] = [value for value in profile.get("elevated_allowed_agent_ids", []) if value != agent_id]
         runtime.store.save_profiles(profiles)
+        runtime.audit.write("agent_deleted", {"agentId": agent_id}, {})
         return {"deleted": agent_id}
 
     @app.post("/api/authorizations")
@@ -1050,6 +1059,10 @@ def create_app(root: Path | None = None) -> FastAPI:
             if grant.state != "Pending" or grant.id in runtime.agents.approving:
                 raise ValueError("Pending request not found.")
             runtime.agents.change(grant, "Denied", "Connection request rejected by user")
+        elif action in {"pause", "takeover"} and grant.state not in {"Approved", "Paused"}:
+            raise ValueError("Only active access can be paused.")
+        elif action == "resume" and (grant.state != "Paused" or not grant.session_id):
+            raise ValueError("Only paused access can be resumed.")
         elif action == "pause":
             runtime.agents.change(grant, "Paused", "Paused by user")
         elif action == "takeover":
@@ -1090,31 +1103,64 @@ def create_app(root: Path | None = None) -> FastAPI:
             return await asyncio.to_thread(runtime.save_activity_settings,
                                            payload.get("directory"), payload.get("retention_days"), set(reviewing))
 
+    @app.post("/api/backup")
+    async def create_backup(payload: dict, session: str = Depends(admin_session)):
+        """One encrypted file with every connection, credential, agent and setting. Built in memory only."""
+        passphrase = backup.check_passphrase(payload.get("passphrase"))  # before spending the passkey check
+        require_passkey(session, "backup_create", "", payload)
+        activity = payload.get("activity") is not False
+        blob = await asyncio.to_thread(backup.create, runtime.store, runtime.audit, passphrase, activity=activity)
+        runtime.audit.write("backup_created", {}, {"bytes": len(blob), "activity": activity})
+        return Response(blob, media_type="application/octet-stream", headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": f'attachment; filename="hilait-backup-{utc_now()[:10]}.hilait"'})
+
+    @app.post("/api/backup/restore", dependencies=[Depends(admin)])
+    async def restore_backup(request: Request):
+        """Body: one JSON line with the passphrase, then the backup file. Nothing is written to disk before it opens."""
+        if not backup.is_fresh(runtime.store):
+            raise ValueError("A backup can be restored only on a new installation, before any connection or agent is added.")
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > backup.MAX_FILE + 4096:
+                raise ValueError("That file is too large to be a Hilait backup.")
+        line, _, blob = bytes(body).partition(b"\n")
+        try:
+            passphrase = json.loads(line)["passphrase"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ValueError("Enter the backup's passphrase.") from exc
+        summary = await asyncio.to_thread(backup.restore, runtime.store, runtime.audit, blob, passphrase)
+        runtime.agents._notify({"type": "profiles"})
+        return summary
+
     @app.get("/api/passkeys", dependencies=[Depends(admin)])
     async def passkey_status():
         return runtime.passkeys.status()
 
-    @app.put("/api/passkeys/settings", dependencies=[Depends(admin)])
-    async def passkey_settings(payload: dict):
-        runtime.auth.verify_code(payload.get("code", ""))
-        return runtime.passkeys.update_settings(payload.get("origin"), payload.get("policy", "off"))
+    @app.put("/api/passkeys/policy")
+    async def passkey_policy(payload: dict, session: str = Depends(admin_session)):
+        policy = str(payload.get("policy", ""))
+        require_passkey(session, "passkey_policy", policy, payload)
+        return runtime.passkeys.set_policy(policy)
 
-    @app.post("/api/passkeys/register/options")
-    async def passkey_registration_options(payload: dict, session: str = Depends(admin_session)):
-        runtime.auth.verify_code(payload.get("code", ""))
-        return runtime.passkeys.registration_options(session, payload.get("name", ""))
+    @app.post("/api/passkeys/invite")
+    async def passkey_invite(payload: dict, response: Response, session: str = Depends(admin_session)):
+        """A one-time link that adds one more passkey, on this device or another."""
+        response.headers["Cache-Control"] = "no-store"
+        require_passkey(session, "passkey_add", "", payload)
+        runtime.audit.write("passkey_invited", {}, {})
+        return runtime.passkeys.invite()
 
-    @app.post("/api/passkeys/register")
-    async def passkey_register(payload: dict, session: str = Depends(admin_session)):
-        return runtime.passkeys.register(session, payload.get("credential") or {})
-
-    @app.post("/api/passkeys/{credential_id}/delete", dependencies=[Depends(admin)])
-    async def passkey_delete(credential_id: str, payload: dict):
-        runtime.auth.verify_code(payload.get("code", ""))
-        return runtime.passkeys.delete(credential_id)
+    @app.post("/api/passkeys/{credential_id}/delete")
+    async def passkey_delete(credential_id: str, payload: dict, session: str = Depends(admin_session)):
+        require_passkey(session, "passkey_delete", credential_id, payload)
+        result = runtime.passkeys.delete(credential_id)
+        runtime.auth.end_all(keep=session)  # whoever used that passkey is signed out
+        return result
 
     @app.post("/api/passkeys/challenge")
-    async def passkey_challenge(payload: dict, session: str = Depends(admin_session)):
+    async def passkey_challenge(payload: dict, request: Request, session: str = Depends(admin_session)):
         action = payload.get("action", "")
         target, elevated = step_up_target(action, str(payload.get("target", "")))
         if action == "authorization_file_access":
@@ -1123,7 +1169,7 @@ def create_app(root: Path | None = None) -> FastAPI:
             wanted = payload.get("file_access")
             if wanted not in scopes or scopes.index(wanted) <= scopes.index(item.get("file_access", "None")):
                 return {"required": False}
-        return runtime.passkeys.assertion_options(session, action, target, elevated=elevated)
+        return runtime.passkeys.assertion_options(session, action, target, page_origin(request), elevated=elevated)
 
     @app.get("/api/transfers/settings", dependencies=[Depends(admin)])
     async def transfer_settings():
@@ -1162,13 +1208,14 @@ def create_app(root: Path | None = None) -> FastAPI:
             raise ValueError("End this agent's access before deleting its log.")
         if not runtime.audit.session(grant_id):
             raise KeyError("Session log not found.")
-        runtime.audit.delete_session(grant_id)
+        await asyncio.to_thread(runtime.audit.delete_session, grant_id)
         reviews = runtime.reviewer.results()
         reviews.pop(grant_id, None)
         runtime.store.write_secure("reviews.enc", reviews)
-        alerts = runtime.store.read_secure("review-alerts.enc", {})
-        alerts.pop(grant_id, None)
-        runtime.store.write_secure("review-alerts.enc", alerts)
+        for name in ("review-alerts.enc", "push-review-alerts.enc"):
+            alerts = runtime.store.read_secure(name, {})
+            if alerts.pop(grant_id, None) is not None:
+                runtime.store.write_secure(name, alerts)
         return {"deleted": grant_id}
 
     @app.get("/api/logs/{grant_id}/export", dependencies=[Depends(admin)])
@@ -1184,7 +1231,11 @@ def create_app(root: Path | None = None) -> FastAPI:
 
     @app.post("/api/review/settings", dependencies=[Depends(admin)])
     async def review_settings(payload: dict):
-        return runtime.reviewer.save_settings(payload)
+        saved = runtime.reviewer.save_settings(payload)
+        runtime.audit.write("review_settings_changed", {}, {key: saved[key] for key in (
+            "provider", "endpoint", "model", "mode", "review_level", "alert_thresholds", "revoke_thresholds",
+            "elevated_revoke_thresholds", "revoke_all_tiers_on_safety")})
+        return saved
 
     @app.post("/api/review/models", dependencies=[Depends(admin)])
     async def review_models(payload: dict):
@@ -1275,6 +1326,10 @@ def create_app(root: Path | None = None) -> FastAPI:
                     return
                 if item is None:
                     continue
+                if isinstance(item, dict) and item.get("type") == "resync":
+                    await websocket.send_json({"type": "reset"})
+                    await websocket.send_json({"type": "output", **session.read()})
+                    continue
                 await websocket.send_json({"type": "output", "base64": base64.b64encode(item).decode()} if isinstance(item, bytes) else item)
         task = asyncio.create_task(outgoing())
         try:
@@ -1305,7 +1360,7 @@ def create_app(root: Path | None = None) -> FastAPI:
 def _valid_socket(websocket: WebSocket, runtime: Runtime, token: str) -> bool:
     origin = websocket.headers.get("origin", "")
     host = websocket.headers.get("host", "")
-    return runtime.auth.valid(token) and origin in {"http://" + host, "https://" + host}
+    return runtime.ready and runtime.auth.valid(token) and origin in {"http://" + host, "https://" + host}
 
 
 async def _authenticate_socket(websocket: WebSocket, runtime: Runtime) -> str | None:
@@ -1329,6 +1384,9 @@ async def _authenticate_socket(websocket: WebSocket, runtime: Runtime) -> str | 
 
 async def run_agent_tool(runtime: Runtime, identity: dict, tool: str, payload: dict) -> Any:
     agents, sessions, files = runtime.agents, runtime.sessions, runtime.files
+    if not runtime.ready:
+        raise LockedError("Hilait restarted and is locked. Its owner must sign in to unlock it; nothing can be requested "
+                          "until then. Tell the user and try again later.")
     if tool == "connections":
         return agents.visible_connections(identity)
     def access_view(grant) -> dict:
@@ -1342,7 +1400,7 @@ async def run_agent_tool(runtime: Runtime, identity: dict, tool: str, payload: d
     if tool == "access_status":
         return access_view(agents.owned(identity, payload["access"]))
     if tool == "release_access":
-        return await agents.release(identity, payload["access"], bool(payload.get("closeConnection", False)))
+        return await agents.release(identity, payload["access"])
     if tool in {"terminal_write", "terminal_read", "terminal_screen", "files", "copy", "request_sudo"}:
         grant = agents.owned(identity, payload["access"], active=True,
                              files=tool in {"files", "copy"},
@@ -1395,13 +1453,24 @@ async def _sudo(runtime: Runtime, grant, command: str, reason: str) -> dict:
         raise ValueError("Managed sudo is unavailable on Windows SSH connections.")
     if not command.strip() or not reason.strip():
         raise ValueError("State the command and reason for sudo.")
+    # Kept apart from Paused: finishing a sudo request must never undo a pause or takeover by the owner.
+    grant.waiting_for_sudo = True
+    runtime.agents._notify({"type": "access", "grant": grant.public()})
+    try:
+        return await _run_sudo(runtime, grant, profile, command, reason)
+    finally:
+        grant.waiting_for_sudo = False
+        grant.last_activity = time.monotonic()
+        runtime.agents._notify({"type": "access", "grant": grant.public()})
+
+
+async def _run_sudo(runtime: Runtime, grant, profile: dict, command: str, reason: str) -> dict:
     policy = profile.get("sudo_policy", "per_request")
     saved = runtime.store.decrypt(profile.get("sudo_secret"))
     authorization = runtime.agents.active_authorization(grant.agent_id, grant.profile_id, grant.privilege)
     consent_key = grant.id if policy == "per_connection" else authorization["id"] if policy == "per_authorization" and authorization else grant.id
     ask = not saved or policy == "per_request" or policy != "never" and consent_key not in runtime.sudo_consents
     password = saved
-    runtime.agents.change(grant, "Paused", "Waiting for human sudo approval")
     if ask:
         request_id = str(uuid.uuid4())
         future = asyncio.get_running_loop().create_future()
@@ -1412,42 +1481,70 @@ async def _sudo(runtime: Runtime, grant, command: str, reason: str) -> dict:
         runtime.agents._notify({"type": "sudo_request", "request": item})
         asyncio.create_task(runtime.push.notify_sudo(item))
         try:
-            decision = await asyncio.wait_for(future, 600)
+            decision = await asyncio.wait_for(future, SUDO_WAIT_SECONDS)
+        except (asyncio.TimeoutError, TimeoutError):
+            raise TimeoutError("Nobody answered the sudo request in time. The command was not run; you can ask again.") from None
         finally:
             runtime.sudo_requests.pop(request_id, None)
         if not decision["approved"]:
-            if grant.state == "Paused":
-                runtime.agents.change(grant, "Approved", "Sudo request denied; ordinary access resumed")
             return {"cancelled": True, "exitCode": None, "output": ""}
         password = saved or decision["password"]
         if not password:
             raise ValueError("Sudo password is required.")
         if saved and policy != "per_request":
             runtime.sudo_consents.add(consent_key)
+    if grant.state != "Approved":
+        raise PermissionError(f"Access is {grant.state}; the sudo command was not run.")
     runtime.audit.write("sudo_requested", grant.context(), {"command": command, "reason": reason})
     session = runtime.sessions.get(grant.session_id)
-    def execute():
-        channel = session.client.get_transport().open_session()
-        try:
-            channel.exec_command("/usr/bin/sudo -k -S -p '' /bin/sh -lc " + shlex.quote(command))
-            channel.sendall(password + "\n")
-            channel.shutdown_write()
-            parts = []
-            while not channel.exit_status_ready() or channel.recv_ready() or channel.recv_stderr_ready():
-                if channel.recv_ready():
-                    parts.append(channel.recv(65536))
-                if channel.recv_stderr_ready():
-                    parts.append(channel.recv_stderr(65536))
-            return channel.recv_exit_status(), b"".join(parts)
-        finally:
-            channel.close()
-    exit_code, output = await asyncio.to_thread(execute)
-    runtime.audit.write("sudo_output", grant.context(), {"exitCode": exit_code, "base64": base64.b64encode(output).decode()})
+    exit_code, output, truncated = await asyncio.to_thread(_sudo_exec, session.client.get_transport(), command, password)
+    runtime.audit.write("sudo_output", grant.context(), {"exitCode": exit_code, "truncated": truncated,
+                                                         "base64": base64.b64encode(output).decode()})
     session.append(output)
-    if grant.state == "Paused":
-        runtime.agents.change(grant, "Approved", "Managed sudo completed")
-    return {"exitCode": exit_code, "output": output[:MAX_SUDO_OUTPUT].decode("utf-8", "replace"),
-            "truncated": len(output) > MAX_SUDO_OUTPUT, "cancelled": False}
+    return {"exitCode": exit_code, "output": output.decode("utf-8", "replace"), "truncated": truncated, "cancelled": False}
 
 
+SUDO_WAIT_SECONDS = 600
 MAX_SUDO_OUTPUT = 262144
+
+
+def _exec(transport, command: str, stdin: bytes = b"") -> tuple[int, bytes, bool]:
+    """Run one command on its own channel, keeping at most MAX_SUDO_OUTPUT bytes of what it prints."""
+    channel = transport.open_session()
+    try:
+        channel.exec_command(command)
+        if stdin:
+            channel.sendall(stdin)
+        channel.shutdown_write()
+        output, truncated = bytearray(), False
+        while True:
+            finished = channel.exit_status_ready()  # read before draining, so late output is not missed
+            got = False
+            for ready, receive in ((channel.recv_ready, channel.recv), (channel.recv_stderr_ready, channel.recv_stderr)):
+                while ready():
+                    got = True
+                    data = receive(65536)
+                    room = MAX_SUDO_OUTPUT - len(output)
+                    output.extend(data[:room])
+                    truncated = truncated or len(data) > room
+            if finished and not got:
+                return channel.recv_exit_status(), bytes(output), truncated
+            if not got:
+                time.sleep(0.02)
+    finally:
+        channel.close()
+
+
+def _sudo_exec(transport, command: str, password: str) -> tuple[int, bytes, bool]:
+    """Run a command with sudo, sending the password only when sudo is certain to consume it.
+
+    With a NOPASSWD rule (or as root) sudo never reads the password, and it would reach the command's own
+    input. So the command is first started with -n, which refuses to run when a password is needed. A
+    random mark printed before the command shows whether it ran.
+    """
+    mark = "hilait-" + secrets.token_hex(16)
+    marked = f"printf %s {mark}\n{command}"
+    code, output, truncated = _exec(transport, "/usr/bin/sudo -k -n /bin/sh -lc " + shlex.quote(marked))
+    if mark.encode() in output:
+        return code, output.replace(mark.encode(), b"", 1), truncated
+    return _exec(transport, "/usr/bin/sudo -k -S -p '' /bin/sh -lc " + shlex.quote(command), (password + "\n").encode())

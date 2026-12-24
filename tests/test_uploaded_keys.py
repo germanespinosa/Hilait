@@ -51,10 +51,10 @@ def base_profile(**extra):
 
 
 @pytest.mark.asyncio
-async def test_upload_is_encrypted_hidden_and_replaced_with_revision_bump(tmp_path, activate_otp):
+async def test_upload_is_encrypted_hidden_and_replaced_with_revision_bump(tmp_path, unlock):
     app = create_app(tmp_path)
     runtime = app.state.runtime
-    headers = {"Authorization": "Bearer " + activate_otp(runtime)}
+    headers = {"Authorization": "Bearer " + unlock(runtime)}
     first = pem(ed25519.Ed25519PrivateKey.generate(), passphrase="pp-one")
     second = pem(ed25519.Ed25519PrivateKey.generate())
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
@@ -74,7 +74,7 @@ async def test_upload_is_encrypted_hidden_and_replaced_with_revision_bump(tmp_pa
         stored = runtime.store.profile(public["id"])
         assert "PRIVATE KEY" not in stored["private_key_data"]
         assert runtime.store.decrypt(stored["private_key_data"]).strip() == first.strip()
-        assert "PRIVATE KEY" not in (tmp_path / "connections.json").read_text()
+        assert "PRIVATE KEY" not in (tmp_path / "data" / "connections.json").read_text()
         state = (await client.get("/api/state", headers=headers)).text
         assert "PRIVATE KEY" not in state and stored["private_key_data"] not in state
         assert runtime.store.public_profile(stored, agent=True).keys() == {"id", "name", "platform", "capabilities"}
@@ -102,10 +102,10 @@ async def test_upload_is_encrypted_hidden_and_replaced_with_revision_bump(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_elevated_tier_upload_maps_into_login_profile(tmp_path, activate_otp):
+async def test_elevated_tier_upload_maps_into_login_profile(tmp_path, unlock):
     app = create_app(tmp_path)
     runtime = app.state.runtime
-    headers = {"Authorization": "Bearer " + activate_otp(runtime)}
+    headers = {"Authorization": "Bearer " + unlock(runtime)}
     normal, elevated = pem(ed25519.Ed25519PrivateKey.generate()), pem(rsa.generate_private_key(65537, 2048))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
         result = await client.post("/api/profiles", headers=headers, json=base_profile(
@@ -138,11 +138,11 @@ async def key_server(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_uploaded_key_logs_in_over_ssh(tmp_path, key_server, activate_otp):
+async def test_uploaded_key_logs_in_over_ssh(tmp_path, key_server, unlock):
     port, key = key_server
     app = create_app(tmp_path / "data")
     runtime = app.state.runtime
-    headers = {"Authorization": "Bearer " + activate_otp(runtime)}
+    headers = {"Authorization": "Bearer " + unlock(runtime)}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
         saved = await client.post("/api/profiles", headers=headers, json={
             **base_profile(port=port, username="harbor-test"), "key_source": "upload",

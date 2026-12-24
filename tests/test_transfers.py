@@ -38,9 +38,9 @@ def test_default_root_is_outside_data_directory(tmp_path, monkeypatch):
         runtime.transfers.root()
 
 
-def test_folder_per_agent_machine_and_tier(tmp_path, activate_otp):
+def test_folder_per_agent_machine_and_tier(tmp_path, unlock):
     runtime = create_app(tmp_path / "data").state.runtime
-    activate_otp(runtime)
+    unlock(runtime)
     runtime.transfers.update_settings(str(tmp_path / "transfers"))
     agent, _ = runtime.store.create_agent("Build Bot / nightly")
     profile = {"id": "1234567890abcdef", "name": "Prod DB #1"}
@@ -73,10 +73,10 @@ def test_transfer_root_validation(tmp_path):
     assert runtime.transfers.update_settings(None)["directory"] == str(runtime.transfers.default_root())
 
 
-async def test_transfer_area_api(tmp_path, activate_otp):
+async def test_transfer_area_api(tmp_path, unlock):
     app = create_app(tmp_path / "data")
     runtime = app.state.runtime
-    headers = {"Authorization": "Bearer " + activate_otp(runtime)}
+    headers = {"Authorization": "Bearer " + unlock(runtime)}
     root = tmp_path / "transfers"
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
         assert (await client.get("/api/transfers/settings")).status_code == 401
@@ -121,10 +121,10 @@ async def test_transfer_area_api(tmp_path, activate_otp):
             "transfer_item_deleted"} <= kinds
 
 
-async def test_local_transfer_approval_uses_managed_folder(tmp_path, fixture_server, activate_otp):
+async def test_local_transfer_approval_uses_managed_folder(tmp_path, fixture_server, unlock):
     app = create_app(tmp_path / "data")
     runtime = app.state.runtime
-    activate_otp(runtime)
+    unlock(runtime)
     runtime.transfers.update_settings(str(tmp_path / "transfers"))
     profile = {"id": "machine-transfer", "name": "Loopback", "host": "127.0.0.1", "port": fixture_server,
                "username": "harbor-test", "secret": runtime.store.encrypt("loopback-fixture-only"),
@@ -152,7 +152,7 @@ async def test_local_transfer_approval_uses_managed_folder(tmp_path, fixture_ser
         with pytest.raises(PermissionError):
             await run_agent_tool(runtime, agent, "copy", {"access": grant.id, "direction": "download",
                                                           "path": "/config.txt", "destination": "../escape.txt"})
-        await runtime.agents.release(agent, grant.id, close_connection=True)
+        await runtime.agents.release(agent, grant.id)
         repeat = await runtime.agents.request(agent, profile["id"], PURPOSE, "LocalTransfers")
         assert repeat.state == "Approved"
         assert repeat.local_folder == str(folder)

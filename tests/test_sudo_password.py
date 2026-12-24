@@ -6,8 +6,8 @@ from pathlib import Path
 import httpx
 import pytest
 
-from hilait.admin_auth import totp
 from hilait.server import create_app
+from soft_authenticator import confirmed
 
 
 @pytest.fixture
@@ -30,12 +30,10 @@ async def wait_for(runtime, session_id, text, seconds=5):
     raise AssertionError(f"{text!r} not in {runtime.sessions.get(session_id).read()['text']!r}")
 
 
-async def test_sudo_password_is_typed_only_at_a_prompt_in_your_own_session(tmp_path, fixture_port, activate_otp):
+async def test_sudo_password_is_typed_only_at_a_prompt_in_your_own_session(tmp_path, fixture_port, unlock):
     app = create_app(tmp_path / "data")
     runtime = app.state.runtime
-    headers = {"Authorization": "Bearer " + activate_otp(runtime)}
-    seed = runtime.store.read_secure("admin-otp.json", {})["seed"]
-    code = lambda: totp(seed, __import__("time").time() + 30)  # next step: never the one used to log in
+    headers = {"Authorization": "Bearer " + unlock(runtime)}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
         saved = await client.post("/api/profiles", headers=headers, json={
             "name": "Box", "host": "127.0.0.1", "port": fixture_port, "username": "harbor-test", "platform": "unix",
@@ -51,16 +49,17 @@ async def test_sudo_password_is_typed_only_at_a_prompt_in_your_own_session(tmp_p
 
         # No prompt on screen: refused, nothing typed.
         status = (await client.get(url, headers=headers)).json()
-        assert status == {"available": True, "confirm": "code", "prompt": False}
-        refused = await client.post(url, headers=headers, json={"code": code()})
+        assert status == {"available": True, "prompt": False}
+        refused = await client.post(url, headers=headers, json={})
         assert refused.status_code == 400 and "Run the command with sudo first" in refused.json()["error"]
 
         await runtime.sessions.write(session, b"sudo id\n", human=True)
         await wait_for(runtime, session, "[sudo] password for harbor-test:")
         assert (await client.get(url, headers=headers)).json()["prompt"] is True
-        wrong = await client.post(url, headers=headers, json={"code": "000000"})
-        assert wrong.status_code in (400, 403, 429)
-        typed = await client.post(url, headers=headers, json={"code": code()})
+        unconfirmed = await client.post(url, headers=headers, json={})
+        assert unconfirmed.status_code == 403
+        typed = await client.post(url, headers=headers,
+                                  json=await confirmed(client, headers, runtime.authenticator, "sudo_password", session))
         assert typed.status_code == 200, typed.text
         await wait_for(runtime, session, "sudo accepted")
         assert "fixture-sudo-secret" not in runtime.sessions.get(session).read()["text"]  # not echoed
@@ -70,10 +69,10 @@ async def test_sudo_password_is_typed_only_at_a_prompt_in_your_own_session(tmp_p
         await runtime.sessions.close(session, "test done")
 
 
-async def test_agent_sessions_and_accounts_without_a_saved_password_are_refused(tmp_path, activate_otp):
+async def test_agent_sessions_and_accounts_without_a_saved_password_are_refused(tmp_path, unlock):
     app = create_app(tmp_path)
     runtime = app.state.runtime
-    headers = {"Authorization": "Bearer " + activate_otp(runtime)}
+    headers = {"Authorization": "Bearer " + unlock(runtime)}
 
     class FakeSession:
         def __init__(self, grant, owner, profile):

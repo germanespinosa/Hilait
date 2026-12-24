@@ -2,15 +2,14 @@
 
 import hashlib
 import sys
-import time
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 
 from hilait import cli
-from hilait.admin_auth import totp
 from hilait.server import create_app
 from hilait import tls
+from soft_authenticator import SoftAuthenticator, set_up
 
 
 def test_lan_certificate_is_reused_and_matches_printed_fingerprint(tmp_path, monkeypatch):
@@ -25,34 +24,31 @@ def test_lan_certificate_is_reused_and_matches_printed_fingerprint(tmp_path, mon
     assert key.read_bytes() == original_key
 
 
-def test_lan_cli_binds_https_without_changing_admin_token(tmp_path, monkeypatch, capsys):
-    app = create_app(tmp_path)
+def run_cli(app, monkeypatch, *arguments):
+    observed, opened = {}, []
     monkeypatch.setattr(cli, "create_app", lambda: app)
     monkeypatch.setattr(tls, "lan_addresses", lambda: ["10.0.10.5"])
-    # cli imported the function, which still resolves lan_addresses in tls.py.
-    observed = {}
     monkeypatch.setattr(cli.uvicorn, "run", lambda *args, **kwargs: observed.update(kwargs))
-    monkeypatch.setattr(sys, "argv", ["hilait", "serve", "--lan"])
-    cli.main()
-    output = capsys.readouterr().out
-    assert "https://10.0.10.5:8765" in output
-    assert app.state.runtime.store.admin_token in output
-    assert observed["host"] == "0.0.0.0"
-    assert observed["ssl_certfile"] and observed["ssl_keyfile"]
-
-
-def test_cli_opens_otp_login_without_printing_admin_token(tmp_path, monkeypatch, capsys):
-    app = create_app(tmp_path)
-    auth = app.state.runtime.auth
-    setup = auth.begin_setup()
-    auth.confirm_setup(totp(setup["secret"], time.time()))
-    monkeypatch.setattr(cli, "create_app", lambda: app)
-    opened = []
     monkeypatch.setattr(cli.webbrowser, "open", opened.append)
-    monkeypatch.setattr(cli.uvicorn, "run", lambda *args, **kwargs: None)
-    monkeypatch.setattr(sys, "argv", ["hilait", "serve", "--open"])
+    monkeypatch.setattr(sys, "argv", ["hilait", "serve", *arguments])
     cli.main()
-    assert opened == ["http://127.0.0.1:8765/"]
+    return observed, opened
+
+
+def test_first_start_prints_a_working_setup_link(tmp_path, monkeypatch, capsys):
+    app = create_app(tmp_path)
+    _, opened = run_cli(app, monkeypatch, "--open")
     output = capsys.readouterr().out
-    assert "OTP enabled" in output
-    assert app.state.runtime.store.admin_token not in output
+    token = opened[0].partition("http://localhost:8765/#setup=")[2]
+    assert token and f"https://<your Hilait domain>/#setup={token}" in output
+    set_up(app.state.runtime.passkeys, SoftAuthenticator(), token=token)
+    assert app.state.runtime.passkeys.configured
+
+
+def test_later_starts_print_no_link(tmp_path, monkeypatch, capsys, unlock):
+    unlock(create_app(tmp_path).state.runtime)
+    observed, opened = run_cli(create_app(tmp_path), monkeypatch, "--lan", "--open")
+    output = capsys.readouterr().out
+    assert "https://10.0.10.5:8765" in output and "Hilait is locked" in output and "#setup" not in output
+    assert opened == ["https://localhost:8765/"]
+    assert observed["host"] == "0.0.0.0" and observed["ssl_certfile"] and observed["ssl_keyfile"]

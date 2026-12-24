@@ -15,10 +15,10 @@ def closed_port() -> int:
 
 
 @pytest.mark.asyncio
-async def test_unreachable_machine_reports_502_without_host(tmp_path, activate_otp):
+async def test_unreachable_machine_reports_502_without_host(tmp_path, unlock):
     app = create_app(tmp_path / "data")
     runtime = app.state.runtime
-    headers = {"Authorization": "Bearer " + activate_otp(runtime)}
+    headers = {"Authorization": "Bearer " + unlock(runtime)}
     profile = {"id": "m1", "name": "alfredAI", "host": "127.0.0.1", "port": closed_port(), "username": "nobody",
                "secret": runtime.store.encrypt("x"), "platform": "unix", "allowed_agent_ids": None}
     runtime.store.save_profiles([profile])

@@ -9,9 +9,7 @@ import re
 import socket
 import threading
 import uuid
-from collections import deque
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Callable
 
 import paramiko
@@ -134,6 +132,11 @@ class Session:
         for queue in list(self.listeners):
             if queue.qsize() < 100:
                 queue.put_nowait(data)
+            else:
+                # A browser that cannot keep up gets the whole buffer again instead of silently losing output.
+                while not queue.empty():
+                    queue.get_nowait()
+                queue.put_nowait({"type": "resync"})
 
 
 class SessionManager:

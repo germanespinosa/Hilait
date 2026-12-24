@@ -1,6 +1,7 @@
 """A software WebAuthn authenticator for tests (ES256, Ed25519, or RS256)."""
 
 import hashlib
+import hmac
 import json
 import os
 import struct
@@ -8,7 +9,9 @@ import struct
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
 
-from hilait.passkeys import b64url, unb64url
+from hilait.encoding import b64url, unb64url
+
+ORIGIN, RP_ID = "https://hilait.example.com", "hilait.example.com"
 
 
 def cbor(value) -> bytes:
@@ -36,10 +39,11 @@ def cbor(value) -> bytes:
 
 
 class SoftAuthenticator:
-    def __init__(self, origin: str, rp_id: str, kind: str = "es256", *, user_verified: bool = True) -> None:
+    def __init__(self, origin: str = ORIGIN, rp_id: str = RP_ID, kind: str = "es256", *, user_verified: bool = True) -> None:
         self.origin, self.rp_id, self.kind, self.user_verified = origin, rp_id, kind, user_verified
         self.credential_id = os.urandom(32)
         self.counter = 0
+        self.prf_secret = os.urandom(32)
         if kind == "es256":
             self.key = ec.generate_private_key(ec.SECP256R1())
             numbers = self.key.public_key().public_numbers()
@@ -93,4 +97,42 @@ class SoftAuthenticator:
                              "signature": b64url(signature), "userHandle": None}}
 
 
-__all__ = ["SoftAuthenticator", "cbor", "unb64url"]
+    def prf(self, options: dict) -> str:
+        """The PRF extension result for a sign-in or setup request."""
+        salt = unb64url(options["extensions"]["prf"]["eval"]["first"])
+        return b64url(hmac.new(self.prf_secret, salt, hashlib.sha256).digest())
+
+
+def set_up(passkeys, authenticator: SoftAuthenticator, name: str = "Pixel", token: str | None = None) -> None:
+    """Add a passkey the way the browser does: create it, then use it once."""
+    token = token or passkeys.invite()["token"]
+    created = authenticator.create(passkeys.register_options(token, authenticator.origin, name))
+    options = passkeys.register(token, created)
+    passkeys.register_finish(token, authenticator.get(options), authenticator.prf(options))
+
+
+def sign_in(passkeys, authenticator: SoftAuthenticator) -> dict:
+    options = passkeys.login_options(authenticator.origin)
+    return passkeys.login(authenticator.get(options), authenticator.prf(options))
+
+
+async def confirmed(client, headers: dict, authenticator: SoftAuthenticator, action: str, target: str = "") -> dict:
+    """The `passkey` field for a request that needs a step-up check."""
+    challenge = await client.post("/api/passkeys/challenge", json={"action": action, "target": target},
+                                  headers={**headers, "Origin": authenticator.origin})
+    assert challenge.status_code == 200 and challenge.json()["required"], challenge.text
+    return {"passkey": authenticator.get(challenge.json()["options"])}
+
+
+__all__ = ["ORIGIN", "RP_ID", "SoftAuthenticator", "cbor", "confirmed", "set_up", "sign_in", "unb64url"]
+
+
+TEST_KEY = "dGVzdC1vbmx5LWtleS10ZXN0LW9ubHkta2V5LXRlc3Q="
+
+
+def open_store(root):
+    """A store unlocked with a fixed key, for tests that do not involve passkeys."""
+    from hilait.storage import Store
+    store = Store(root)
+    store.use_keys([TEST_KEY])
+    return store

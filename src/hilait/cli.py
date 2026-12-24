@@ -22,12 +22,6 @@ def main() -> None:
     mcp = sub.add_parser("mcp", help="run the personal stdio MCP bridge")
     mcp.add_argument("--server", help="full HTTPS URL of the Hilait instance")
     mcp.add_argument("--ca-cert", help="trusted CA certificate for a private HTTPS instance")
-    otp = sub.add_parser("otp", help="manage the local web authenticator")
-    otp_sub = otp.add_subparsers(dest="otp_command", required=True)
-    otp_sub.add_parser("reset", help="remove the OTP seed from this server account (stop Hilait first)")
-    passkeys = sub.add_parser("passkeys", help="manage passkey (fingerprint) approval checks")
-    passkeys_sub = passkeys.add_subparsers(dest="passkeys_command", required=True)
-    passkeys_sub.add_parser("reset", help="forget all passkeys and stop requiring them (stop Hilait first)")
     updater = sub.add_parser("updater", help="set up in-app updates (Linux systemd, run with sudo)")
     updater_sub = updater.add_subparsers(dest="updater_command", required=True)
     install = updater_sub.add_parser("install", help="install the root update helper for the Hilait service")
@@ -64,47 +58,40 @@ def main() -> None:
         from .mcp_server import build_mcp
         build_mcp(args.server, args.ca_cert).run(transport="stdio")
         return
-    if args.command == "otp":
-        from .storage import Store
-        store = Store()
-        store.discard_connections()
-        store.write_secure("admin-otp.json", {})
-        print("OTP reset. Saved connections and machine authorizations were deleted. Restart Hilait and sign in with the admin token.")
-        return
-    if args.command == "passkeys":
-        from .passkeys import Passkeys
-        from .storage import Audit, Store
-        store = Store()
-        Passkeys(store, Audit(store)).reset()
-        print("Passkeys reset. Approvals no longer require a passkey. Restart Hilait and add a new passkey in Settings → Security.")
-        return
     if args.host not in {"127.0.0.1", "::1", "localhost"}:
         parser.error("For network access, use --lan to enable HTTPS. --host is for loopback only.")
     if not 1 <= args.port <= 65535:
         parser.error("Port must be between 1 and 65535.")
     app = create_app()
-    protocol = "https" if args.lan else "http"
-    url = f"{protocol}://127.0.0.1:{args.port}"
+    runtime = app.state.runtime
     uvicorn_options = {}
     if args.lan:
-        key_password = app.state.runtime.store.tls_password()
-        certificate, private_key, fingerprint, addresses = ensure_lan_certificate(app.state.runtime.store.root, key_password)
-        uvicorn_options = {"ssl_certfile": str(certificate), "ssl_keyfile": str(private_key),
-                           "ssl_keyfile_password": key_password}
+        certificate, private_key, fingerprint, addresses = ensure_lan_certificate(runtime.store.files)
+        uvicorn_options = {"ssl_certfile": str(certificate), "ssl_keyfile": str(private_key)}
         for address in addresses:
             print(f"Hilait LAN: https://{address}:{args.port}", flush=True)
         if not addresses:
             print(f"Hilait LAN: https://<this-server's-IP>:{args.port}", flush=True)
         print(f"Self-signed certificate SHA-256: {fingerprint}", flush=True)
-    else:
+        print("Passkeys need a domain name with a trusted certificate: reach this listener through a reverse proxy.",
+              flush=True)
+    # Passkeys work on "localhost" but not on 127.0.0.1.
+    url = f"{'https' if args.lan else 'http'}://localhost:{args.port}"
+    if not args.lan:
         print(f"Hilait: {url}", flush=True)
-    otp_enabled = app.state.runtime.auth.enabled()
-    if otp_enabled:
-        print("OTP enabled: open Hilait and enter your authenticator code.", flush=True)
+    path = "/"
+    if not runtime.passkeys.configured:
+        path = "/#setup=" + runtime.passkeys.invite()["token"]
+        print("\nHilait is not set up yet. Open this link within 15 minutes to create your passkey. Use the address you "
+              "will always open Hilait at, because the passkey works only there:", flush=True)
+        if not args.lan:
+            print(f"  {url}{path}", flush=True)
+        print(f"  https://<your Hilait domain>{path}", flush=True)
+        print("The link works once. Restart Hilait to get a new one.\n", flush=True)
     else:
-        print(f"Admin token: {app.state.runtime.store.admin_token}", flush=True)
+        print("Hilait is locked. Sign in with your passkey to unlock it.", flush=True)
     if args.open:
-        webbrowser.open(url + ("/" if otp_enabled else "/#token=" + app.state.runtime.store.admin_token))
+        webbrowser.open(url + path)
     import logging
     logging.getLogger("httpx").setLevel(logging.WARNING)  # it logs every request at INFO
     uvicorn.run(app, host="0.0.0.0" if args.lan else args.host, port=args.port,

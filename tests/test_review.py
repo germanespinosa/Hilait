@@ -11,11 +11,12 @@ from hilait import review as review_module
 from hilait.ntfy import NtfyNotifier
 from hilait.review import Reviewer
 from hilait.server import create_app
-from hilait.storage import Audit, Store
+from hilait.storage import Audit
+from soft_authenticator import open_store
 
 
 def recorded_session(tmp_path):
-    store = Store(tmp_path)
+    store = open_store(tmp_path)
     audit = Audit(store)
     context = {"grant": "grant-1", "agent": "Agent", "connection": "Machine",
                "purpose": "Inspect service status and report findings without changing files."}
@@ -31,10 +32,10 @@ def recorded_session(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_activity_settings_api_moves_records_and_prunes_reviews(tmp_path, activate_otp, monkeypatch):
+async def test_activity_settings_api_moves_records_and_prunes_reviews(tmp_path, unlock, monkeypatch):
     app = create_app(tmp_path / "data")
     runtime = app.state.runtime
-    headers = {"Authorization": "Bearer " + activate_otp(runtime)}
+    headers = {"Authorization": "Bearer " + unlock(runtime)}
     old = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat()
     monkeypatch.setattr("hilait.storage.utc_now", lambda: old)
     runtime.audit.write("access_requested", {"grant": "old-session"}, {})
@@ -83,7 +84,7 @@ def test_evidence_hash_reuses_unchanged_session_index(tmp_path, monkeypatch):
 
 
 def test_light_review_explains_menu_input_without_sending_command_results(tmp_path):
-    store = Store(tmp_path)
+    store = open_store(tmp_path)
     audit = Audit(store)
     context = {"grant": "menu-session", "purpose": "Inspect DHCP mappings and DNS rewrites."}
     audit.write("access_requested", context, {"purpose": context["purpose"]})
@@ -170,10 +171,10 @@ def test_provider_change_does_not_reuse_saved_api_key(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_extend_authorization_can_become_permanent(tmp_path, activate_otp):
+async def test_extend_authorization_can_become_permanent(tmp_path, unlock):
     app = create_app(tmp_path)
     runtime = app.state.runtime
-    headers = {"Authorization": "Bearer " + activate_otp(runtime)}
+    headers = {"Authorization": "Bearer " + unlock(runtime)}
     agent, _ = runtime.store.create_agent("Extension fixture")
     profile = {"id": "extension-machine", "name": "Extension machine", "host": "localhost", "port": 22,
                "username": "fixture", "platform": "unix", "allowed_agent_ids": None}
@@ -201,10 +202,10 @@ async def test_extend_authorization_can_become_permanent(tmp_path, activate_otp)
 
 
 @pytest.mark.asyncio
-async def test_change_authorization_file_access(tmp_path, activate_otp, monkeypatch):
+async def test_change_authorization_file_access(tmp_path, unlock, monkeypatch):
     app = create_app(tmp_path)
     runtime = app.state.runtime
-    headers = {"Authorization": "Bearer " + activate_otp(runtime)}
+    headers = {"Authorization": "Bearer " + unlock(runtime)}
     agent, _ = runtime.store.create_agent("File scope fixture")
     profile = {"id": "file-scope-machine", "name": "File scope machine", "host": "localhost", "port": 22,
                "username": "fixture", "platform": "unix", "allowed_agent_ids": None}
@@ -250,10 +251,10 @@ async def test_change_authorization_file_access(tmp_path, activate_otp, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_permanent_authorization_and_low_score_revocation(tmp_path, monkeypatch, activate_otp):
+async def test_permanent_authorization_and_low_score_revocation(tmp_path, monkeypatch, unlock):
     app = create_app(tmp_path)
     runtime = app.state.runtime
-    admin_session = activate_otp(runtime)
+    admin_session = unlock(runtime)
     agent, _ = runtime.store.create_agent("Review fixture")
     profile = {"id": "review-machine", "name": "Review machine", "host": "localhost", "port": 22,
                "username": "fixture", "platform": "unix", "allowed_agent_ids": None}
@@ -387,10 +388,10 @@ async def test_provider_model_listing(tmp_path, monkeypatch, provider, endpoint,
 
 
 @pytest.mark.asyncio
-async def test_review_endpoint_notifies_once_for_new_low_score(tmp_path, monkeypatch, activate_otp):
+async def test_review_endpoint_notifies_once_for_new_low_score(tmp_path, monkeypatch, unlock):
     app = create_app(tmp_path)
     runtime = app.state.runtime
-    admin = {"Authorization": "Bearer " + activate_otp(runtime)}
+    admin = {"Authorization": "Bearer " + unlock(runtime)}
     context = {"grant": "grant-1", "agent": "Agent", "connection": "Machine", "purpose": "Check service status."}
     runtime.audit.write("access_requested", context, {"purpose": context["purpose"]})
     runtime.audit.write("terminal_input_sent", context, {"base64": base64.b64encode(b"status\n").decode()})
@@ -451,7 +452,7 @@ async def test_gemini_openai_endpoint_lists_models_and_reviews(tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_provider_errors_show_the_providers_message_instead_of_crashing(tmp_path, monkeypatch, activate_otp):
+async def test_provider_errors_show_the_providers_message_instead_of_crashing(tmp_path, monkeypatch, unlock):
     """A rejected key used to escape model listing as an unexplained HTTP 500."""
     store, audit = recorded_session(tmp_path)
     reviewer = Reviewer(store, audit)
@@ -469,7 +470,7 @@ async def test_provider_errors_show_the_providers_message_instead_of_crashing(tm
         await reviewer.models("https://example.com/v1", "k", "openai")
 
     app = create_app(tmp_path / "web")
-    headers = {"Authorization": "Bearer " + activate_otp(app.state.runtime)}
+    headers = {"Authorization": "Bearer " + unlock(app.state.runtime)}
     _mock(monkeypatch, lambda request: httpx.Response(400, json=GOOGLE_BAD_KEY))
     async with _REAL_CLIENT(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
         response = await client.post("/api/review/models", headers=headers,

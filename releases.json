@@ -4,6 +4,7 @@
     {
       "version": "1.0.7",
       "date": "2026-12-24",
+      "commit": "21dcc87870221479f11f1ef433e2c49ecaaeaa8b",
       "notes": [
         "Reviewing all pending sessions now shows what is happening live: progress, the current session, the model's answer as it arrives and each score as it comes in. You can stop it, and it waits and continues when the provider limits the rate.",
         "A reviewed session keeps its name and date in the Logs window.",

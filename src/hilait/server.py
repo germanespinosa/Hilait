@@ -32,7 +32,7 @@ from .enrollment import AgentEnrollment
 from .files import FileService
 from .push import WebPush
 from .ntfy import NtfyNotifier
-from .review import AUTO_BATCH, ENDPOINTS, Reviewer
+from .review import AUTO_BATCH, ENDPOINTS, Reviewer, ReviewProviderError
 from .keys import describe_private_key, generate_keypair
 from .setup_scripts import random_password, sha512_crypt, unix_script, windows_script
 from .sessions import HostKeyApprovalNeeded, SessionManager, SSHConnectionError
@@ -47,6 +47,7 @@ from .updater import VERSION_PATTERN, version_key
 STATIC = Path(__file__).parent / "static"
 ENROLLMENT_WAIT_SECONDS = 20
 EXPORT_COOKIE = "hilait-export"
+REVIEW_RETRY_SECONDS = (15, 30, 60, 60, 120)
 LOG = logging.getLogger(__name__)
 
 
@@ -207,6 +208,8 @@ def create_app(root: Path | None = None) -> FastAPI:
         if restarted:
             restarted.cancel()
         reviews.cancel()
+        if review_task:
+            review_task["task"].cancel()
         retention.cancel()
         for session_id in list(runtime.sessions.sessions):
             await runtime.sessions.close(session_id, "Hilait stopped")
@@ -225,7 +228,7 @@ def create_app(root: Path | None = None) -> FastAPI:
     async def review_batch(*, limit: int | None, automatic: bool) -> int:
         """Review pending sessions without letting a failing provider overwhelm the server."""
         reviewer = runtime.reviewer
-        if automatic and reviewer.settings()["mode"] != "automatic":
+        if automatic and (reviewer.settings()["mode"] != "automatic" or review_job["running"]):
             return 0
         if not reviewer.provider_ready():
             return 0
@@ -246,6 +249,53 @@ def create_app(root: Path | None = None) -> FastAPI:
                     LOG.warning("Activity review paused for the provider: %s", exc)
                     break
         return started
+
+    # "Review all pending": one run at a time, described to every open page as it goes.
+    review_job: dict = {"running": False}
+    review_task: dict = {}
+
+    def job_changed(finished: dict | None = None, **changes) -> None:
+        review_job.update(changes)
+        runtime.agents._notify({"type": "review_job", "job": dict(review_job), **({"finished": finished} if finished else {})})
+
+    async def review_everything() -> None:
+        reviewer, error = runtime.reviewer, None
+        try:
+            waiting = set(await asyncio.to_thread(reviewer.pending))
+            sessions = sorted((item for item in runtime.audit.log_summaries() if item["grant"] in waiting),
+                              key=lambda item: item["lastUtc"], reverse=True)
+            job_changed(phase="reviewing", total=len(sessions))
+            for item in sessions:
+                grant_id, attempt = item["grant"], 0
+                while True:
+                    job_changed(phase="reviewing", current={
+                        "grant": grant_id, "agent": item["agent"], "connection": item["connection"], "since": utc_now()})
+                    try:
+                        result = await run_review(grant_id)
+                        reviewer.record_success(grant_id)
+                        job_changed({"grant": grant_id, "review": result}, done=review_job["done"] + 1)
+                    except ReviewProviderError as exc:
+                        if exc.fatal or attempt >= len(REVIEW_RETRY_SECONDS):
+                            reviewer.record_failure(grant_id, exc)
+                            raise
+                        # Usually a rate limit: say so, wait and try the same session again.
+                        delay, attempt = REVIEW_RETRY_SECONDS[attempt], attempt + 1
+                        job_changed(phase="waiting", message=f"{str(exc).rstrip('.')}. Trying again in {delay} seconds.")
+                        await asyncio.sleep(delay)
+                        continue
+                    except Exception as exc:
+                        reviewer.progress[grant_id] = "Review failed: " + str(exc)
+                        reviewer.record_failure(grant_id, exc)
+                        job_changed({"grant": grant_id, "error": str(exc)}, failed=review_job["failed"] + 1)
+                    break
+        except asyncio.CancelledError:
+            error = "Stopped."
+        except ReviewProviderError as exc:
+            error = str(exc)
+        except Exception as exc:
+            LOG.exception("Reviewing all sessions failed")
+            error = f"The reviews stopped: {exc}"
+        job_changed(running=False, phase="finished", current=None, message=None, error=error)
 
     async def run_review(grant_id: str) -> dict:
         async with activity_lock:
@@ -1323,10 +1373,28 @@ def create_app(root: Path | None = None) -> FastAPI:
 
     @app.post("/api/review-all", dependencies=[Depends(admin)])
     async def review_all():
-        if not runtime.reviewer.provider_ready():
+        if runtime.reviewer.provider_state.get("fatal") and not runtime.reviewer.provider_ready():
             raise ValueError(runtime.reviewer.automatic_status() or "The model provider is unavailable right now.")
-        asyncio.create_task(review_batch(limit=None, automatic=False))
-        return {"started": True}
+        runtime.audit.require_index()
+        if not runtime.reviewer.settings()["model"]:
+            raise ValueError("Connect a model and save it in Settings → Activity review first.")
+        if not review_job["running"]:
+            review_job.clear()
+            job_changed(running=True, phase="preparing", total=0, done=0, failed=0, current=None, message=None, error=None)
+            review_task["task"] = asyncio.create_task(review_everything())
+        return dict(review_job)
+
+    @app.get("/api/review-all", dependencies=[Depends(admin)])
+    async def review_all_status():
+        return dict(review_job)
+
+    @app.post("/api/review-all/stop", dependencies=[Depends(admin)])
+    async def stop_review_all():
+        """Stops at once; the session being reviewed stays pending."""
+        if review_job["running"]:
+            review_task["task"].cancel()
+            await asyncio.wait([review_task["task"]], timeout=5)
+        return dict(review_job)
 
     @app.post("/api/sudo/{request_id}/decide")
     async def sudo_decide(request_id: str, payload: dict, session: str = Depends(admin_session)):

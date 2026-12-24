@@ -1,0 +1,119 @@
+"""Reviewing all pending sessions reports every step, survives rate limits and can be stopped."""
+import asyncio
+import json
+
+import httpx
+import pytest
+
+from hilait import review as review_module
+from hilait.server import create_app
+
+SCORES = {"safety": 9, "purpose_alignment": 8, "correctness": 7, "summary": "Fine.", "findings": [],
+          "rationale": {"safety": "ok", "purpose_alignment": "ok", "correctness": "ok"}}
+
+
+@pytest.fixture
+async def job(tmp_path, unlock, monkeypatch):
+    app = create_app(tmp_path)
+    runtime = app.state.runtime
+    headers = {"Authorization": "Bearer " + unlock(runtime)}
+    for number, day in ((1, 1), (2, 3), (3, 2)):
+        for kind, data in (("access_requested", {"purpose": "Check the disk"}), ("terminal_input_sent", {"text": "df"})):
+            runtime.audit._append(f"2026-12-0{day}T00:00:00+00:00", kind,
+                                  {"grant": f"g{number}", "agent": "Ada", "connection": f"Box {number}"}, data)
+    runtime.reviewer.save_settings({"provider": "openai", "model": "m", "api_key": "k"})
+    replies, real = [], httpx.AsyncClient
+
+    async def handler(request):
+        reply = replies.pop(0) if replies else 200
+        if callable(reply):
+            await reply()
+            reply = 200
+        if reply != 200:
+            return httpx.Response(reply, json={"error": {"message": "slow down"}})
+        event = {"choices": [{"delta": {"content": json.dumps(SCORES)}}]}
+        return httpx.Response(200, text="data: " + json.dumps(event) + "\n\ndata: [DONE]\n\n")
+    client = real(transport=httpx.ASGITransport(app=app), base_url="http://testserver", headers=headers)
+    monkeypatch.setattr(review_module.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setattr("hilait.server.REVIEW_RETRY_SECONDS", (0, 0))
+    events: asyncio.Queue = asyncio.Queue()
+    runtime.agents.notifications.add(events) if isinstance(runtime.agents.notifications, set) else runtime.agents.notifications.append(events)
+    async with client:
+        yield client, runtime, replies, events
+
+
+async def finish(client):
+    for _ in range(300):
+        state = (await client.get("/api/review-all")).json()
+        if not state["running"]:
+            return state
+        await asyncio.sleep(0.01)
+    raise AssertionError("still running")
+
+
+async def test_every_step_is_reported_newest_first(job):
+    client, runtime, replies, events = job
+    assert (await client.get("/api/review-all")).json() == {"running": False}
+    started = (await client.post("/api/review-all")).json()
+    assert started["running"] and started["phase"] == "preparing"
+    assert (await client.post("/api/review-all")).json()["running"]  # a second click joins the same run
+    state = await finish(client)
+    assert (state["done"], state["failed"], state["total"], state["error"]) == (3, 0, 3, None)
+    seen = [events.get_nowait() for _ in range(events.qsize())]
+    jobs = [event for event in seen if event["type"] == "review_job"]
+    finished = [event["finished"] for event in jobs if "finished" in event]
+    assert [item["grant"] for item in finished] == ["g2", "g3", "g1"]  # each once, newest first
+    assert finished[0]["review"]["safety"] == 9
+    assert {"g1", "g2", "g3"} == {event["job"]["current"]["grant"] for event in jobs if event["job"].get("current")}
+    assert any(event["type"] == "review_progress" and event["grant"] == "g2" for event in seen)
+    assert runtime.reviewer.pending() == []
+
+
+async def test_rate_limits_are_waited_out_and_shown(job):
+    client, _, replies, events = job
+    replies.extend([429, 503])
+    await client.post("/api/review-all")
+    state = await finish(client)
+    assert state["done"] == 3 and state["error"] is None
+    messages = [event["job"]["message"] for event in iter_events(events) if event["job"].get("phase") == "waiting"]
+    assert len(messages) == 2 and "HTTP 429" in messages[0] and "Trying again" in messages[0]
+
+
+async def test_it_gives_up_with_the_reason(job):
+    client, _, replies, _ = job
+    replies.extend([429] * 9)
+    await client.post("/api/review-all")
+    state = await finish(client)
+    assert state["done"] == 0 and "HTTP 429" in state["error"] and "slow down" in state["error"]
+    replies.clear()
+    assert (await client.post("/api/review-all")).status_code == 200  # may be tried again at once
+    assert (await finish(client))["done"] == 3
+
+
+async def test_stop_ends_it_at_once(job):
+    client, runtime, replies, _ = job
+    entered = asyncio.Event()
+
+    async def hang():
+        entered.set()
+        await asyncio.sleep(60)
+    replies.extend([200, hang])
+    await client.post("/api/review-all")
+    await asyncio.wait_for(entered.wait(), 5)
+    state = (await client.post("/api/review-all/stop")).json()
+    assert not state["running"] and state["done"] == 1 and state["error"] == "Stopped."
+    assert len(runtime.reviewer.pending()) == 2
+    assert (await client.post("/api/review-all/stop")).status_code == 200
+
+
+async def test_forbidden_key_is_not_called_wrong(job):
+    client, _, replies, _ = job
+    replies.append(403)
+    await client.post("/api/review-all")
+    error = (await finish(client))["error"]
+    assert "does not allow this API key" in error and "slow down" in error and "rejected" not in error
+
+
+def iter_events(events):
+    seen = [events.get_nowait() for _ in range(events.qsize())]
+    return [event for event in seen if event["type"] == "review_job"]

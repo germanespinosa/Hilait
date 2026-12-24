@@ -143,3 +143,27 @@ def test_locked_store_has_no_index(tmp_path):
     audit = Audit(Store(tmp_path))
     audit.checkpoint(force=True)
     assert not audit.indexed and not audit.store.path("activity-index").exists()
+
+
+def test_a_review_does_not_rename_or_move_the_session(tmp_path):
+    audit = Audit(open_store(tmp_path))
+    context = {"grant": "g1", "agent": "Ada", "agentId": "a", "connection": "Box", "purpose": "Look", "privilege": "normal"}
+    audit._append("2026-01-01T00:00:00+00:00", "access_requested", context, {})
+    before, last = audit.log_summaries(), dict(audit._grant_last)
+    audit.write("activity_reviewed", {"grant": "g1"}, {"safety": 9})
+    audit.write("notification_sent", {"grant": "g1"}, {})
+    assert audit.log_summaries() == before and audit._grant_last == last
+    assert len(audit.session("g1")) == 3  # still part of its log, and deleted with it
+    audit._append("2026-01-02T00:00:00+00:00", "terminal_output", context, {})
+    assert audit.log_summaries()[0]["lastUtc"].startswith("2026-01-02")
+
+
+def test_an_index_saved_by_an_older_version_is_built_again(tmp_path):
+    audit = Audit(open_store(tmp_path))
+    fill(audit, 60)
+    audit.checkpoint()
+    saved = audit.store.read_secure("activity-index", {})
+    saved["version"], saved["summaries"]["g1"]["agent"] = 1, "wrong"
+    audit.store.write_secure("activity-index", saved)
+    again = indexed(Audit(open_store(tmp_path)))
+    assert again.log_summaries() == audit.log_summaries()

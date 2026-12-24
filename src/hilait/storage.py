@@ -250,6 +250,10 @@ def _missing(what: str) -> Any:
     raise KeyError(f"{what} not found.")
 
 
+ABOUT_SESSIONS = {"activity_reviewed", "review_access_revoked"}
+INDEX_VERSION = 2  # raise it when _index_record changes, so that saved indexes are built again
+
+
 class ActivityLoading(RuntimeError):
     """The activity log is still being read after a start (HTTP 503)."""
 
@@ -410,7 +414,7 @@ class Audit:
             if not self.ready or not self.indexed or not (force or self.sequence - self._saved >= self.INLINE):
                 return
             self.store.write_secure("activity-index", {
-                "sequence": self.sequence, "problems": self.problems,
+                "version": INDEX_VERSION, "sequence": self.sequence, "problems": self.problems,
                 "hashes": base64.b64encode(b"".join(bytes.fromhex(item or "00" * 32) for item in self._hashes)).decode(),
                 "grants": self._grants, "summaries": self._summaries,
                 "last": {grant: moment.isoformat() for grant, moment in self._grant_last.items()},
@@ -425,7 +429,7 @@ class Audit:
     def _load_index(self, newest: int, last: int) -> None:
         try:
             saved = self.store.read_secure("activity-index", None)
-            if not saved:
+            if not saved or saved.get("version") != INDEX_VERSION:
                 return
             raw, count = base64.b64decode(saved["hashes"]), int(saved["sequence"])
             hashes = [raw[start:start + 32].hex() for start in range(0, len(raw), 32)]
@@ -587,14 +591,19 @@ class Audit:
         if not grant:
             self._global.append((timestamp, record["sequence"]))
             return
-        self._grant_last[grant] = max(self._grant_last.get(grant, timestamp), timestamp)
         self._grants.setdefault(grant, []).append(record["sequence"])
+        known = self._summaries.get(grant)
+        # Reviews and notifications are recorded about a session later. They are not its activity: they must not
+        # change when it was last active, and they do not carry its name.
+        later = record["kind"] in ABOUT_SESSIONS or record["kind"].startswith("notification_")
+        if not later or grant not in self._grant_last:
+            self._grant_last[grant] = max(self._grant_last.get(grant, timestamp), timestamp)
+        given = {name: context.get(name) for name in ("agent", "agentId", "connection", "purpose", "privilege")
+                 if context.get(name) is not None}
         self._summaries[grant] = {
-            "grant": grant, "agent": context.get("agent"), "agentId": context.get("agentId"),
-            "connection": context.get("connection"), "purpose": context.get("purpose"),
-            "privilege": context.get("privilege", "legacy"),
-            "lastUtc": record["utc"],
-        }
+            **(known or {"grant": grant, "agent": None, "agentId": None, "connection": None, "purpose": None,
+                         "privilege": "legacy"}),
+            **given, "lastUtc": known["lastUtc"] if known and later else record["utc"]}
 
     # -- reading --------------------------------------------------------------------
     def grant_ids(self) -> list[str]:

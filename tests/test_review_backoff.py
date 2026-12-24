@@ -40,7 +40,7 @@ async def test_rejected_key_pauses_reviews_instead_of_hammering_the_provider(tmp
     runtime.reviewer.save_settings({"provider": "openai", "model": "gpt-test", "api_key": "sk-bad", "mode": "automatic"})
     assert len(runtime.reviewer.pending()) == 12
     async with provider["client"](transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
-        assert (await client.post("/api/review-all", headers=headers)).json() == {"started": True}
+        assert (await client.post("/api/review-all", headers=headers)).json()["running"] is True
         for _ in range(50):
             await asyncio.sleep(0.02)
             if runtime.reviewer.provider_state:

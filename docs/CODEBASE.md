@@ -6,7 +6,7 @@ lives, and the invariants that changes must preserve. The user-facing
 behaviour is documented in [README.md](../README.md); credential handling is
 documented in [CREDENTIAL_SECURITY.md](CREDENTIAL_SECURITY.md).
 
-*Last reviewed for package version **1.0.6** (passkey-only sign-in, vault, backups),
+*Last reviewed for package version **1.0.7** (passkey-only sign-in, vault, backups),
 2026-12-24.* Update this file
 whenever a change alters the architecture, an API, a stored file, or an
 invariant listed below.
@@ -452,7 +452,7 @@ depending on `sudo_policy` (`runtime.sudo_consents`, in memory).
   thread; meanwhile `ready` is true, `indexed` is false, new records are appended and kept in `_tail`, and anything
   that needs the index calls `require_index()` (`ActivityLoading`, HTTP 503). Background work must check `indexed`.
   `checkpoint()` saves the index hourly, on shutdown and after deletions; `_drop_index()` removes it before records
-  are deleted, so a crash cannot bring them back into the lists. With a saved index, older records are checked when read, not at start.
+  are deleted (raise `INDEX_VERSION` when `_index_record` changes), so a crash cannot bring them back into the lists. With a saved index, older records are checked when read, not at start.
 * In-memory indexes (`_grants`, `_summaries`, `_grant_last`, `_hashes`) make
   `session(grant_id)` and log summaries cheap; `session()` re-verifies each
   record's hash and links.
@@ -500,7 +500,11 @@ depending on `sudo_policy` (`runtime.sudo_consents`, in memory).
   all tiers. `review-revocations.json` makes revocation idempotent per review.
 * Modes: `on_demand` (UI buttons, `/api/review-all`) or `automatic`
   (lifespan loop every 30 s over `Reviewer.pending()`).
-* `server.review_batch()` drives both modes. Provider failures are classified in
+* **Review all pending** is one server-side job (`review_job`, `review_everything()`): `POST /api/review-all` starts or joins
+  it, `GET` returns it, `POST /api/review-all/stop` cancels it. Each step is sent as a `review_job` event (with `finished` for
+  a completed session) and the model's text as `review_progress`; `paintReviewJob()` in app.js draws them. Non-fatal
+  provider errors are retried after `REVIEW_RETRY_SECONDS`.
+* `server.review_batch()` drives automatic reviews. Provider failures are classified in
   `review._provider_error` (used by both model listing and reviews; it appends the
   provider's own `error.message` via `_provider_detail`, and streamed error bodies
   are read first): 400/401/403/404 are fatal (Google reports a bad key as 400) (pause until the settings

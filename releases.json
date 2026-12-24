@@ -2,6 +2,15 @@
   "repo": "germanespinosa/Hilait",
   "releases": [
     {
+      "version": "1.0.7",
+      "date": "2026-12-24",
+      "notes": [
+        "Reviewing all pending sessions now shows what is happening live: progress, the current session, the model's answer as it arrives and each score as it comes in. You can stop it, and it waits and continues when the provider limits the rate.",
+        "A reviewed session keeps its name and date in the Logs window.",
+        "A key that the provider does not allow is no longer described as a wrong key, and long messages fit their box."
+      ]
+    },
+    {
       "version": "1.0.6",
       "date": "2026-12-24",
       "commit": "36074b6c1ad2cb11d299ba31af15af0472e60fde",

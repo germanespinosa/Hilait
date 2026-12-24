@@ -43,16 +43,19 @@ def _provider_detail(response: httpx.Response) -> str:
     error = data.get("error") if isinstance(data, dict) else None
     message = error.get("message") if isinstance(error, dict) else error if isinstance(error, str) else ""
     message = " ".join(str(message or "").split())
-    return f" The provider said: {message[:300]}" if message else ""
+    return f" The provider said: {message[:600]}" if message else ""
 
 
 def _provider_error(exc: Exception) -> ReviewProviderError:
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
         detail = _provider_detail(exc.response)
-        if status in (401, 403):
-            return ReviewProviderError(f"The model provider rejected the API key (HTTP {status}). "
+        if status == 401:
+            return ReviewProviderError("The model provider rejected the API key (HTTP 401). "
                                        f"Update it in Settings → Activity review.{detail}", fatal=True)
+        if status == 403:  # often a valid key whose project or restrictions do not allow this service
+            return ReviewProviderError("The model provider does not allow this API key to be used here (HTTP 403). "
+                                       f"Check the key's permissions and restrictions with the provider.{detail}", fatal=True)
         if status == 400:  # Google reports an invalid key this way; a malformed request will not fix itself either
             return ReviewProviderError(f"The model provider refused the request (HTTP 400). "
                                        f"Check the API key, model and server URL in Settings → Activity review.{detail}", fatal=True)

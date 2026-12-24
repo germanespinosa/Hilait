@@ -860,20 +860,70 @@
   }
   function sudoModal(request){openModal(head('Agent requests sudo',`${request.agent} · ${request.connection}`)+`<p>${escaped(request.reason)}</p><div class="code">${escaped(request.command)}</div><form id="sudo-form">${request.hasSavedPassword?'<p>Approve use of the saved sudo password.</p>':field('Sudo password','password','','password','required')}<div class="actions"><button type="button" id="sudo-deny" class="danger">Deny</button><button class="primary">Approve sudo</button></div></form>`,true);selectedProfile=state.sessions.find(s=>s.id===request.session)?.profile||selectedProfile;selectedSession=request.session;render();$('#sudo-deny').onclick=()=>action(async()=>{await api(`/api/sudo/${request.id}/decide`,'POST',{approved:false});closeModal();});$('#sudo-form').onsubmit=e=>{e.preventDefault();action(async()=>{await api(`/api/sudo/${request.id}/decide`,'POST',{approved:true,password:e.target.password?.value||''});closeModal();});};}
 
+  // ---- Live reviews: "Review all pending" runs on the server and reports each step to every open page ----
+  let reviewJob=null,reviewDetail='',reviewTimer=null;
+  function logReview(review,none){
+    return `<div class="scores">${review?['safety','purpose_alignment','correctness'].filter(axis=>review[axis]!=null).map(axis=>`<span class="score ${scoreTone(review[axis])}">${escaped(axis.replace('_',' '))} ${review[axis]}/10</span>`).join(''):`<span class="score">${escaped(none)}</span>`}</div>${review?.summary?`<p class="review-summary">${escaped(review.summary)}</p>`:''}`;
+  }
+  function logRow(grant){return [...document.querySelectorAll('#logs-list [data-log]')].find(row=>row.dataset.log===grant);}
+  function markReviewing(grant,message){
+    const row=logRow(grant);if(!row)return;
+    row.classList.add('reviewing');row.querySelector('[data-log-review]').innerHTML=`<div class="scores"><span class="score working">Reviewing now</span></div><p class="review-live">${escaped(message||'Starting…')}</p>`;
+  }
+  function reviewFinished(done){
+    const row=logRow(done.grant);if(!row)return;
+    row.classList.remove('reviewing');row.querySelector('[data-log-review]').innerHTML=logReview(done.review,'Review failed')+(done.error?`<p class="review-summary">${escaped(done.error)}</p>`:'');
+  }
+  function seconds(since){const passed=Math.max(0,Math.round((Date.now()-new Date(since))/1000));return passed<60?`${passed} s`:`${Math.floor(passed/60)} min ${passed%60} s`;}
+  function paintReviewJob(){
+    const job=reviewJob||{},box=$('#review-job'),finished=(job.done||0)+(job.failed||0),count=n=>`${n} session${n===1?'':'s'}`;
+    const failed=job.failed?` · ${job.failed} failed`:'';
+    if(job.running)status(job.phase==='preparing'?'Finding sessions to review…':`Reviewing ${Math.min(finished+1,job.total)} of ${job.total}`);
+    if(!job.running&&reviewTimer){clearInterval(reviewTimer);reviewTimer=null;}
+    if(!box)return;
+    if(job.running){
+      if(!box.querySelector('progress'))box.innerHTML='<div class="review-job"><div class="review-job-head"><strong data-job-title></strong><button type="button" class="danger" data-job-stop>Stop</button></div><progress></progress><p data-job-now></p><p class="review-live" data-job-detail></p></div>';
+      box.querySelector('[data-job-title]').textContent=job.phase==='preparing'?'Finding sessions to review…':`Reviewing ${Math.min(finished+1,job.total)} of ${count(job.total)}${failed}`;
+      const bar=box.querySelector('progress');if(job.phase==='preparing')bar.removeAttribute('value');else{bar.max=job.total||1;bar.value=finished;}
+      box.querySelector('[data-job-now]').textContent=job.current?`${job.current.agent||'Agent'} · ${job.current.connection||'Connection'} · ${seconds(job.current.since)}`:'';
+      box.querySelector('[data-job-detail]').textContent=job.phase==='waiting'?job.message:reviewDetail;
+      box.querySelector('[data-job-stop]').onclick=event=>{event.target.disabled=true;action(()=>api('/api/review-all/stop','POST',{}));};
+      if(!reviewTimer)reviewTimer=setInterval(paintReviewJob,1000);
+      return;
+    }
+    const pending=Number(box.dataset.pending);
+    box.innerHTML=`${job.phase==='finished'?`<p class="${job.error&&job.error!=='Stopped.'?'review-status':'setting-hint'}" role="status">${escaped(`${job.error?job.error+' ':'Finished. '}${count(job.done)} reviewed${failed}.`)}</p>`:''}${pending?`<div class="actions"><button id="review-all" class="primary">Review ${pending} pending</button></div>`:''}`;
+    if(pending)$('#review-all').onclick=event=>{event.target.disabled=true;event.target.textContent='Starting…';action(async()=>{try{reviewDetail='';const started=await api('/api/review-all','POST',{});/* live events may already be further along */if(!reviewJob?.running)reviewJob=started;}finally{paintReviewJob();}});};
+  }
+  function onReviewJob(data){
+    const before=reviewJob,box=$('#review-job');reviewJob=data.job;
+    if(data.finished){reviewFinished(data.finished);reviewDetail='';if(box&&data.finished.review)box.dataset.pending=Math.max(0,box.dataset.pending-1);}
+    const grant=data.job.current?.grant;
+    if(grant&&grant!==before?.current?.grant){reviewDetail='Reading the session…';markReviewing(grant,reviewDetail);}
+    if(!data.job.running){document.querySelectorAll('#logs-list .reviewing').forEach(row=>{row.classList.remove('reviewing');row.querySelector('[data-log-review]').innerHTML=logReview(null,'Not reviewed yet');});status(data.job.error||'Reviews finished');}
+    paintReviewJob();
+  }
+  function onReviewProgress(data){
+    if(reviewJob?.current?.grant===data.grant){reviewDetail=data.message;paintReviewJob();}else status(data.message);
+    const live=logRow(data.grant)?.querySelector('.review-live');if(live)live.textContent=data.message;else markReviewing(data.grant,data.message);
+    const line=$('#review-progress');if(line)line.textContent=data.message;
+  }
+
   async function showLogs(){
-    const logs=await api('/api/logs');
-    const pending=logs.some(log=>log.needsReview);
-    openModal(head('Agent session logs')+`${pending?'<div class="actions"><button id="review-all" class="primary">Review all pending</button></div>':''}${state.activityProblems?.length?`<div class="review-status" role="alert"><strong>Part of the activity log is damaged or missing.</strong><ul>${state.activityProblems.map(item=>`<li>${escaped(item)}</li>`).join('')}</ul></div>`:''}<div id="logs-list"></div>`, false, 'tall');
-    if(pending)$('#review-all').onclick=()=>action(async()=>{await api('/api/review-all','POST',{});toast('Pending reviews started');});
-    if(!logs.length){$('#logs-list').innerHTML='<p class="empty-message">No agent sessions recorded yet.</p>';return;}
+    const [logs,job]=await Promise.all([api('/api/logs'),api('/api/review-all')]);
+    reviewJob=job;
+    openModal(head('Agent session logs')+`<div id="review-job" data-pending="${logs.filter(log=>log.needsReview).length}"></div>${state.activityProblems?.length?`<div class="review-status" role="alert"><strong>Part of the activity log is damaged or missing.</strong><ul>${state.activityProblems.map(item=>`<li>${escaped(item)}</li>`).join('')}</ul></div>`:''}<div id="logs-list"></div>`, false, 'tall');
+    if(!logs.length){$('#logs-list').innerHTML='<p class="empty-message">No agent sessions recorded yet.</p>';paintReviewJob();return;}
     for(const log of logs){
-      const row=document.createElement('div');row.className='log-row';row.tabIndex=0;row.setAttribute('role','button');
-      row.innerHTML=`<strong>${escaped(log.agent||'Agent')} · ${escaped(log.connection||'Connection')} · ${escaped(tierLabel(log.privilege))}</strong><small>${escaped(log.purpose||'')} · ${new Date(log.lastUtc).toLocaleString()}${log.review?' · '+escaped(log.review.level||'Deep')+' review':''}</small><div class="scores">${log.review?['safety','purpose_alignment','correctness'].filter(axis=>log.review[axis]!=null).map(axis=>{const score=log.review[axis];return `<span class="score ${score<4?'low':score<7?'mid':'high'}">${escaped(axis.replace('_',' '))} ${score}/10</span>`;}).join(''):`<span class="score">${log.needsReview?'Not reviewed yet':'No review'}</span>`}</div>${log.review?.summary?`<p class="review-summary">${escaped(log.review.summary)}</p>`:''}`;
+      const row=document.createElement('div');row.className='log-row';row.tabIndex=0;row.setAttribute('role','button');row.dataset.log=log.grant;
+      row.innerHTML=`<strong>${escaped(log.agent||'Agent')} · ${escaped(log.connection||'Connection')} · ${escaped(tierLabel(log.privilege))}</strong><small>${escaped(log.purpose||'')} · ${new Date(log.lastUtc).toLocaleString()}${log.review?' · '+escaped(log.review.level||'Deep')+' review':''}</small><div data-log-review>${logReview(log.review,log.needsReview?'Not reviewed yet':'No review')}</div>`;
       row.onclick=()=>showLogDetail(log.grant);
       row.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();showLogDetail(log.grant);}};
       row.oncontextmenu=e=>{e.preventDefault();menu([...(log.needsReview||log.review?.schema_version!==3?[[`${log.review?'Update':'Run'} ${state.reviewSettings.review_level||'deep'} review`,()=>reviewSession(log.grant)]]:[]),["Export for analysis",()=>exportLog(log.grant)],["Delete log",()=>deleteLog(log.grant)]],e.clientX,e.clientY);};
       $('#logs-list').appendChild(row);
     }
+    if(job.current)markReviewing(job.current.grant,reviewDetail);
+    paintReviewJob();
   }
   function logTime(value){const date=new Date(value);return Number.isNaN(date.getTime())?String(value||'Unknown time'):date.toLocaleString();}
   function logBytes(value){
@@ -1037,11 +1087,13 @@
     };
     paint(tab);
   }
-  async function reviewSession(id){closeModal();status('Reviewing session…');try{await api(`/api/review/${id}`,'POST',{});await showLogDetail(id,'review');status('Review complete');}catch(error){status('Review failed: '+error.message);toast(error.message,true);}}
+  async function reviewSession(id){
+    if(logRow(id)){markReviewing(id,'Reading the session…');try{const review=await api(`/api/review/${id}`,'POST',{}),box=$('#review-job');reviewFinished({grant:id,review});if(box&&!reviewJob?.running){box.dataset.pending=Math.max(0,box.dataset.pending-1);paintReviewJob();}status('Review complete');}catch(error){reviewFinished({grant:id,error:error.message});status('Review failed');}return;}
+    closeModal();status('Reviewing session…');try{await api(`/api/review/${id}`,'POST',{});await showLogDetail(id,'review');status('Review complete');}catch(error){status('Review failed: '+error.message);toast(error.message,true);}}
   async function exportLog(id){const response=await fetch(`/api/logs/${id}/export`,{headers:{Authorization:'Bearer '+token}});if(!response.ok){toast('Export failed',true);return;}const blob=await response.blob();const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=`hilait-${id}.json`;a.click();setTimeout(()=>URL.revokeObjectURL(url),5000);}
   function deleteLog(id){confirmDialog('Delete session log','Its recorded evidence and review will be permanently removed.','Delete log',()=>api(`/api/logs/${id}`,'DELETE'),showLogs);}
 
-  function eventStream(){eventsSocket?.close();const socket=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws/events`);eventsSocket=socket;socket.onopen=()=>socket.send(JSON.stringify({type:'auth',token}));socket.onmessage=async event=>{const data=JSON.parse(event.data);if(data.type==='state'){state=data.state;render();return;}if(data.type==='review_progress'){status(data.message);const line=$('#review-progress');if(line)line.textContent=data.message;return;}if(data.type==='sudo_request'){sudoModal(data.request);return;}await refresh();if(data.type==='agent_token_request') toast('Agent token request · Review in Settings → Agent Access');if(data.type.startsWith('agent_token_') && $('#modal .settings-nav button[data-tab="agents"]')?.classList.contains('active')) settingsTab('agents');if(data.type==='request'){const pending=state.grants.find(g=>g.access===data.grant.access&&g.state==='Pending');if(pending){shownRequests.add(pending.access);requestModal(pending);}}// On a phone only one pane shows, so never switch away from what the user is looking at; the session
+  function eventStream(){eventsSocket?.close();const socket=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws/events`);eventsSocket=socket;socket.onopen=()=>socket.send(JSON.stringify({type:'auth',token}));socket.onmessage=async event=>{const data=JSON.parse(event.data);if(data.type==='state'){state=data.state;render();return;}if(data.type==='review_progress'){onReviewProgress(data);return;}if(data.type==='review_job'){onReviewJob(data);return;}if(data.type==='sudo_request'){sudoModal(data.request);return;}await refresh();if(data.type==='agent_token_request') toast('Agent token request · Review in Settings → Agent Access');if(data.type.startsWith('agent_token_') && $('#modal .settings-nav button[data-tab="agents"]')?.classList.contains('active')) settingsTab('agents');if(data.type==='request'){const pending=state.grants.find(g=>g.access===data.grant.access&&g.state==='Pending');if(pending){shownRequests.add(pending.access);requestModal(pending);}}// On a phone only one pane shows, so never switch away from what the user is looking at; the session
 // appears under Open sessions instead. Wider layouts keep following new sessions as before.
 const follow=(profile,session,label)=>{if(narrow()){if(session!==selectedSession)status(`${label} · see Open sessions`);return;}selectedProfile=profile;selectedSession=session;render();};
 if(data.type==='session_opened')follow(data.profile,data.session,'Session opened');if(data.type==='access'&&data.grant.state==='Approved'&&data.grant.session)follow(data.grant.profile,data.grant.session,`${data.grant.agent} connected to ${data.grant.connection}`);};socket.onclose=e=>{if(eventsSocket!==socket)return;if(e.code===4401){login();return;}setTimeout(()=>{if(token)eventStream();},2500);};}

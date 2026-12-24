@@ -6,7 +6,7 @@ lives, and the invariants that changes must preserve. The user-facing
 behaviour is documented in [README.md](../README.md); credential handling is
 documented in [CREDENTIAL_SECURITY.md](CREDENTIAL_SECURITY.md).
 
-*Last reviewed for package version **1.0.7** (passkey-only sign-in, vault, backups),
+*Last reviewed for package version **1.0.8** (passkey-only sign-in, vault, backups),
 2026-12-24.* Update this file
 whenever a change alters the architecture, an API, a stored file, or an
 invariant listed below.
@@ -447,12 +447,18 @@ depending on `sudo_policy` (`runtime.sudo_consents`, in memory).
 * `activity-head` names the newest record, so a cut-off end is noticed. `open()` never fails on damage:
   problems go to `Audit.problems` (shown in the logs dialog) and are logged once as `activity_log_damaged`.
   `records()` is strict and raises instead.
-* **Unlocking never reads the whole log.** `open()` takes the newest number and hash from the head and the last file,
-  loads `activity-index`, and reads at most `INLINE` (500) records itself. A longer remainder is read by a background
-  thread; meanwhile `ready` is true, `indexed` is false, new records are appended and kept in `_tail`, and anything
-  that needs the index calls `require_index()` (`ActivityLoading`, HTTP 503). Background work must check `indexed`.
-  `checkpoint()` saves the index hourly, on shutdown and after deletions; `_drop_index()` removes it before records
-  are deleted (raise `INDEX_VERSION` when `_index_record` changes), so a crash cannot bring them back into the lists. With a saved index, older records are checked when read, not at start.
+* **Unlocking never reads the whole log.** `open()` takes the newest number and hash from the head and the last file and
+  loads `activity-index`. What the index does not cover is kept in `_gaps` and read **newest first**: up to `INLINE` (500)
+  records in `open()`, more in a background thread. `ready` means that recording works, `indexed` that no gaps are left.
+  Meanwhile `log_summaries()` returns the sessions known so far and `session()` works for those indexed from their
+  `access_requested` record (`_begun`); anything that needs the whole log calls `require_index()` (`ActivityLoading`, HTTP 503).
+  Background work must check `indexed`. `checkpoint()` saves the index, gaps included, hourly, on shutdown and after deletions,
+  so reading resumes after a restart; `_drop_index()` removes it before records are deleted, so a crash cannot bring them back.
+  With a saved index, older records are checked when read, not at start.
+* `_summarize()` must accept a session's records in any order. When it changes, raise `INDEX_VERSION`: the saved index stays in
+  use and `_summarize_again()` renews the summaries from a few records per session. Never make a format change reread the log.
+* `GET /api/logs?limit=&before=` returns one page. Building it must not read records: `Reviewer.outdated()` compares the
+  session's `lastSequence` with the review's `through` and hashes the evidence only when they differ.
 * In-memory indexes (`_grants`, `_summaries`, `_grant_last`, `_hashes`) make
   `session(grant_id)` and log summaries cheap; `session()` re-verifies each
   record's hash and links.
@@ -532,7 +538,7 @@ Admin (Bearer session): `/api/notifications/ntfy` (+ `test`), `GET /api/state`,
 `{id}/permissions`, `{id}/revoke`, `DELETE {id}`), `/api/authorizations`
 (+ `{id}/extend|file-access|revoke`), `GET /api/grants/{id}`,
 `POST /api/grants/{id}/{approve|reject|pause|takeover|resume|revoke}`,
-`/api/logs` (+ `{id}`, `DELETE {id}`, `{id}/export`),
+`/api/logs?limit=&before=` (one page; + `{id}`, `DELETE {id}`, `{id}/export`),
 `GET|PUT /api/activity/settings`, `POST /api/activity/export` `{days, encrypted, passphrase, passkey}` (sets a
 one-minute, single-use cookie) then `GET /api/activity/export/download`, `GET|PUT /api/transfers/settings`,
 `GET /api/transfers?path=` (list), `GET|POST|DELETE /api/transfers/file?path=`

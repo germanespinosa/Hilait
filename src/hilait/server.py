@@ -1158,14 +1158,28 @@ def create_app(root: Path | None = None) -> FastAPI:
         return grant.public()
 
     @app.get("/api/logs", dependencies=[Depends(admin)])
-    async def logs():
-        contexts: dict[str, dict] = {}
-        results = runtime.reviewer.results()
-        pending = set(runtime.reviewer.pending())
-        for context in runtime.audit.log_summaries():
-            grant = context["grant"]
-            contexts[grant] = {**context, "review": results.get(grant), "needsReview": grant in pending}
-        return sorted(contexts.values(), key=lambda item: item["lastUtc"], reverse=True)
+    async def logs(limit: int = 25, before: str | None = None):
+        """One page of sessions, newest first. `before` is the `next` of the previous page."""
+        return await asyncio.to_thread(log_page, max(1, min(limit, 100)), before)
+
+    def log_page(limit: int, before: str | None) -> dict:
+        audit, reviewer = runtime.audit, runtime.reviewer
+        order = lambda item: f"{item['lastUtc']} {item['grant']}"
+        sessions = sorted(audit.log_summaries(), key=order, reverse=True)
+        older = [item for item in sessions if before is None or order(item) < before]
+        results, settings, page = reviewer.results(), reviewer.settings(), []
+        for item in older[:limit]:
+            result = results.get(item["grant"])
+            try:
+                outdated = reviewer.outdated(item["grant"], result, settings)
+            except ActivityLoading:
+                outdated = False
+            page.append({**item, "review": result, "needsReview": outdated})
+        unread = audit.unread
+        return {"sessions": page, "next": order(page[-1]) if len(older) > limit else None,
+                "last": order(page[-1]) if page else before, "total": len(sessions),
+                "loading": {"read": audit.sequence - unread, "total": audit.sequence} if unread else None,
+                "pending": None if unread or before is not None else len(reviewer.pending())}
 
     @app.get("/api/activity/settings", dependencies=[Depends(admin)])
     async def activity_settings():

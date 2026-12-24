@@ -910,20 +910,44 @@
   }
 
   async function showLogs(){
-    const [logs,job]=await Promise.all([api('/api/logs'),api('/api/review-all')]);
-    reviewJob=job;
-    openModal(head('Agent session logs')+`<div id="review-job" data-pending="${logs.filter(log=>log.needsReview).length}"></div>${state.activityProblems?.length?`<div class="review-status" role="alert"><strong>Part of the activity log is damaged or missing.</strong><ul>${state.activityProblems.map(item=>`<li>${escaped(item)}</li>`).join('')}</ul></div>`:''}<div id="logs-list"></div>`, false, 'tall');
-    if(!logs.length){$('#logs-list').innerHTML='<p class="empty-message">No agent sessions recorded yet.</p>';paintReviewJob();return;}
-    for(const log of logs){
+    const [first,job]=await Promise.all([api('/api/logs'),api('/api/review-all')]);
+    reviewJob=job;let page=first,busy=false;
+    openModal(head('Agent session logs')+`<div id="review-job" data-pending="${page.pending??''}"></div>${state.activityProblems?.length?`<div class="review-status" role="alert"><strong>Part of the activity log is damaged or missing.</strong><ul>${state.activityProblems.map(item=>`<li>${escaped(item)}</li>`).join('')}</ul></div>`:''}<div id="logs-list"></div><div id="logs-more"></div>`, false, 'tall');
+    const list=$('#logs-list'),more=$('#logs-more');
+    const add=log=>{
+      if(logRow(log.grant))return;
       const row=document.createElement('div');row.className='log-row';row.tabIndex=0;row.setAttribute('role','button');row.dataset.log=log.grant;
       row.innerHTML=`<strong>${escaped(log.agent||'Agent')} · ${escaped(log.connection||'Connection')} · ${escaped(tierLabel(log.privilege))}</strong><small>${escaped(log.purpose||'')} · ${new Date(log.lastUtc).toLocaleString()}${log.review?' · '+escaped(log.review.level||'Deep')+' review':''}</small><div data-log-review>${logReview(log.review,log.needsReview?'Not reviewed yet':'No review')}</div>`;
-      row.onclick=()=>showLogDetail(log.grant);
-      row.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();showLogDetail(log.grant);}};
+      row.onclick=()=>action(()=>showLogDetail(log.grant));
+      row.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();row.click();}};
       row.oncontextmenu=e=>{e.preventDefault();menu([...(log.needsReview||log.review?.schema_version!==3?[[`${log.review?'Update':'Run'} ${state.reviewSettings.review_level||'deep'} review`,()=>reviewSession(log.grant)]]:[]),["Export for analysis",()=>exportLog(log.grant)],["Delete log",()=>deleteLog(log.grant)]],e.clientX,e.clientY);};
-      $('#logs-list').appendChild(row);
-    }
-    if(job.current)markReviewing(job.current.grant,reviewDetail);
-    paintReviewJob();
+      list.appendChild(row);
+      if(reviewJob?.current?.grant===log.grant)markReviewing(log.grant,reviewDetail);
+    };
+    const show=()=>{
+      page.sessions.forEach(add);
+      const shown=list.children.length,loading=page.loading;
+      more.innerHTML=(loading?`<p class="setting-hint" role="status">Older sessions are still being read: ${Math.floor(loading.read/loading.total*100)}% (${loading.read.toLocaleString()} of ${loading.total.toLocaleString()} records). They appear here by themselves.</p><progress max="${loading.total}" value="${loading.read}"></progress>`:'')
+        +(page.next?`<div class="actions"><button type="button" id="logs-older">Show older sessions</button><span class="setting-hint">${shown} of ${page.total}${loading?' so far':''}</span></div>`:'')
+        +(!shown&&!loading?'<p class="empty-message">No agent sessions recorded yet.</p>':'');
+      if(page.next)$('#logs-older').onclick=event=>{event.target.disabled=true;action(()=>load(page.next));};
+    };
+    const load=async before=>{
+      if(busy)return;busy=true;
+      try{const result=await api('/api/logs'+(before?'?before='+encodeURIComponent(before):''));page={...result,last:result.last||page.last};if(list.isConnected)show();}finally{busy=false;}
+    };
+    // While older records are being read: add sessions as they turn up, until the first page is full.
+    const follow=async()=>{
+      if(!list.isConnected)return;
+      try{
+        if(!page.next)await load(page.last);
+        else{const now=await api('/api/logs?limit=1');page={...page,loading:now.loading,total:now.total};show();}
+        if(!page.loading){const now=await api('/api/logs?limit=1'),box=$('#review-job');if(box&&list.isConnected){box.dataset.pending=now.pending??'';paintReviewJob();}return;}
+      }catch{/* try again */}
+      setTimeout(follow,3000);
+    };
+    show();paintReviewJob();
+    if(page.loading)setTimeout(follow,3000);
   }
   function logTime(value){const date=new Date(value);return Number.isNaN(date.getTime())?String(value||'Unknown time'):date.toLocaleString();}
   function logBytes(value){

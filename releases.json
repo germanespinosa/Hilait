@@ -2,6 +2,13 @@
   "repo": "germanespinosa/Hilait",
   "releases": [
     {
+      "version": "1.0.8",
+      "date": "2026-12-24",
+      "notes": [
+        "The Logs window opens at once, 25 sessions at a time, however long the activity log is. If the log has to be read again, the newest sessions come first, older ones appear by themselves, and a restart continues where it stopped."
+      ]
+    },
+    {
       "version": "1.0.7",
       "date": "2026-12-24",
       "commit": "21dcc87870221479f11f1ef433e2c49ecaaeaa8b",

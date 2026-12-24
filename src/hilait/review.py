@@ -354,13 +354,17 @@ class Reviewer:
 
     def pending(self) -> list[str]:
         grants = self.audit.grant_ids()
-        settings = self.settings()
-        results = self.results()
-        return sorted(grant for grant in grants if grant not in results or
-                      results[grant].get("evidence_hash") != self.evidence_hash(grant, settings["review_level"]) or
-                      results[grant].get("level") != settings["review_level"] or
-                      results[grant].get("provider") != settings["provider"] or
-                      results[grant].get("model") != settings["model"])
+        settings, results = self.settings(), self.results()
+        return sorted(grant for grant in grants if self.outdated(grant, results.get(grant), settings))
+
+    def outdated(self, grant_id: str, result: dict | None, settings: dict) -> bool:
+        """Whether a session has no review for these settings, or went on after it. Rarely needs to read the session."""
+        if (not result or result.get("level") != settings["review_level"] or
+                result.get("provider") != settings["provider"] or result.get("model") != settings["model"]):
+            return True
+        if self.audit.last_sequence(grant_id) <= result.get("through", 0):
+            return False
+        return result.get("evidence_hash") != self.evidence_hash(grant_id, settings["review_level"])
 
     async def review(self, grant_id: str, progress: Callable[[str], None] | None = None) -> dict:
         lock = self._locks.setdefault(grant_id, asyncio.Lock())
@@ -372,6 +376,7 @@ class Reviewer:
         if not settings["model"]:
             raise ValueError("Connect a model and save it in Activity review settings first.")
         level = settings["review_level"]
+        through = self.audit.last_sequence(grant_id)  # before reading: anything later is not covered
         evidence = await asyncio.to_thread(self.evidence, grant_id, level)
         serialized = json.dumps(evidence, ensure_ascii=False)
         if len(serialized.encode()) > 400_000:
@@ -431,7 +436,7 @@ class Reviewer:
         result = {**scores, "correctness": scores.get("correctness"), "rationale": {axis: rationale[axis] for axis in axes},
                   "summary": summary.strip(), "findings": findings, "evidence_refs": evidence_refs,
                   "schema_version": REVIEW_SCHEMA_VERSION, "level": level, "provider": settings["provider"],
-                  "model": settings["model"], "reviewed_utc": utc_now(), "evidence_hash": digest}
+                  "model": settings["model"], "reviewed_utc": utc_now(), "evidence_hash": digest, "through": through}
         all_results = self.results()
         all_results[grant_id] = result
         self.store.write_secure("reviews.enc", all_results)

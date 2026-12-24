@@ -192,6 +192,8 @@ body.modal-open { overflow: hidden; }
 .review-job-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .review-job progress { display: block; width: 100%; height: 8px; margin: 10px 0; accent-color: var(--accent); }
 .review-job p { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
+#logs-more progress { display: block; width: 100%; height: 8px; margin: 8px 0; accent-color: var(--accent); }
+#logs-more .actions { align-items: center; justify-content: flex-start; }
 .review-live { min-height: 1.5em; max-height: 3em; margin: 8px 0 0; overflow: hidden; color: var(--muted); font-family: var(--font-mono); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
 .log-row.reviewing { border-color: var(--accent); }
 .score.working { color: var(--accent); background: var(--accent-soft); animation: working 1.4s ease-in-out infinite; }

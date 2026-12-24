@@ -4,7 +4,7 @@
     {
       "version": "0.1.72",
       "date": "2026-12-24",
-      "commit": "",
+      "commit": "9b632bf6af34bf7de7e936c26aa4e8c03b5f88ff",
       "notes": [
         "Revoke now warns you when the agent still has an authorization for that machine, which would approve its next request without asking, and offers to revoke that too. The session still ends on the first click."
       ]

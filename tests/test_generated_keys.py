@@ -139,7 +139,7 @@ async def test_generated_key_logs_in_over_ssh(tmp_path, unlock):
             await asyncio.wait_for(process.wait(), 10)
 
 
-root_only = pytest.mark.skipif(os.geteuid() != 0 or not shutil.which("useradd") or not shutil.which("visudo")
+root_only = pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0 or not shutil.which("useradd") or not shutil.which("visudo")
                                or not shutil.which("sudo"), reason="runs the setup script for real: needs root, useradd, visudo, sudo")
 
 

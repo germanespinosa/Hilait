@@ -6,8 +6,8 @@ lives, and the invariants that changes must preserve. The user-facing
 behaviour is documented in [README.md](../README.md); credential handling is
 documented in [CREDENTIAL_SECURITY.md](CREDENTIAL_SECURITY.md).
 
-*Last reviewed for package version **0.1.71** (provider error messages, Gemini),
-2026-12-21.* Update this file
+*Last reviewed for package version **0.1.72** (revoke reports a remaining
+authorization), 2026-12-24.* Update this file
 whenever a change alters the architecture, an API, a stored file, or an
 invariant listed below.
 
@@ -338,7 +338,9 @@ States: `Pending → Approved ⇄ Paused → {Denied, Expired, Revoked, Closed}`
    creates/updates a timed (≤8760 h) or permanent authorization. Elevated
    approval requires `elevated_confirmed: true`.
 5. Human controls: pause, takeover (sets `human_controlled`, pauses idle
-   timer), resume, revoke (closes session).
+   timer), resume, revoke (closes session). Revoke keeps any standing
+   authorization; its response carries `authorization` (`id`, `expires_utc`,
+   `permanent`, or null) so app.js can offer to revoke that too.
 6. Agent finishes with `release_access(closeConnection=true)`.
 7. `idle_loop` closes sessions idle longer than the profile timeout (no
    agent tool call; `owned(active=True)` refreshes `last_activity`). Agents

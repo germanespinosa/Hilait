@@ -2,6 +2,14 @@
   "repo": "germanespinosa/Hilait",
   "releases": [
     {
+      "version": "0.1.72",
+      "date": "2026-12-24",
+      "commit": "",
+      "notes": [
+        "Revoke now warns you when the agent still has an authorization for that machine, which would approve its next request without asking, and offers to revoke that too. The session still ends on the first click."
+      ]
+    },
+    {
       "version": "0.1.71",
       "date": "2026-12-22",
       "commit": "80398e7f27d805cbad67f3b8eae77b229a65492b",

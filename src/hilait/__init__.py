@@ -1,4 +1,4 @@
 """Hilait's cross-platform local server and browser workspace."""
 
-__version__ = "0.1.71"
+__version__ = "0.1.72"
 

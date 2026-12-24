@@ -1062,6 +1062,10 @@ def create_app(root: Path | None = None) -> FastAPI:
             runtime.agents.change(grant, "Revoked", "Revoked by user")
             if grant.session_id and grant.session_id in runtime.sessions.sessions:
                 await runtime.sessions.close(grant.session_id, "Agent access revoked by user")
+            # Revoking ends this session only. Report an authorization that would let the agent straight back in.
+            authorization = runtime.agents.active_authorization(grant.agent_id, grant.profile_id, grant.privilege)
+            return {**grant.public(), "authorization": authorization and {
+                key: authorization.get(key) for key in ("id", "expires_utc", "permanent")}}
         else:
             raise ValueError("Unknown access action.")
         return grant.public()

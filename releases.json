@@ -4,6 +4,7 @@
     {
       "version": "1.0.9",
       "date": "2026-12-24",
+      "commit": "e018221ee9236b012d5559826ff54afd4eace6b5",
       "notes": [
         "When the AI provider wants payment, reviews stop at once and say so, instead of trying again and again. After adding credit, just start them again."
       ]

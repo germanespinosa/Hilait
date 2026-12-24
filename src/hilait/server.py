@@ -36,7 +36,7 @@ from .review import AUTO_BATCH, ENDPOINTS, Reviewer
 from .keys import describe_private_key, generate_keypair
 from .setup_scripts import random_password, sha512_crypt, unix_script, windows_script
 from .sessions import HostKeyApprovalNeeded, SessionManager, SSHConnectionError
-from .storage import Audit, LockedError, Store, utc_now
+from .storage import ActivityLoading, Audit, LockedError, Store, utc_now
 from .passkeys import Passkeys
 from .remote_mcp import RemoteMCP
 from .security import SecurityMiddleware
@@ -115,6 +115,8 @@ class Runtime:
         await asyncio.gather(self.ntfy.notify_pending(grant), self.push.notify_pending(grant), return_exceptions=True)
 
     def prune_activity(self, reviewing: set[str] | None = None) -> dict:
+        if not self.audit.indexed:  # still reading the log; without its list, every review would look stale
+            return {"sessions_deleted": 0}
         active = {grant.id for grant in self.agents.grants.values() if grant.state not in ENDED}
         active.update(reviewing or set())
         expired = self.audit.prune(active)
@@ -183,7 +185,7 @@ def create_app(root: Path | None = None) -> FastAPI:
         async def automatic_reviews():
             while True:
                 await asyncio.sleep(30)
-                if not runtime.ready:
+                if not runtime.audit.indexed:
                     continue
                 try:
                     await review_batch(limit=AUTO_BATCH, automatic=True)
@@ -195,6 +197,7 @@ def create_app(root: Path | None = None) -> FastAPI:
                 try:
                     async with activity_lock:
                         await asyncio.to_thread(runtime.prune_activity, set(reviewing))
+                        await asyncio.to_thread(runtime.audit.checkpoint)
                 except Exception:
                     LOG.exception("Activity retention failed")
                 await asyncio.sleep(3600)
@@ -207,6 +210,7 @@ def create_app(root: Path | None = None) -> FastAPI:
         retention.cancel()
         for session_id in list(runtime.sessions.sessions):
             await runtime.sessions.close(session_id, "Hilait stopped")
+        await asyncio.to_thread(runtime.audit.checkpoint)
         await mcp_lifespan.__aexit__(None, None, None)
 
     app = FastAPI(title="Hilait", version=__version__, lifespan=lifespan)
@@ -378,6 +382,10 @@ def create_app(root: Path | None = None) -> FastAPI:
     @app.exception_handler(LockedError)
     async def locked_handler(request: Request, exc: LockedError):
         return JSONResponse(status_code=423, content={"error": str(exc), "code": "locked"})
+
+    @app.exception_handler(ActivityLoading)
+    async def activity_loading_handler(request: Request, exc: ActivityLoading):
+        return JSONResponse(status_code=503, content={"error": str(exc), "code": "activity_loading"})
 
     @app.exception_handler(PermissionError)
     async def permission_handler(request: Request, exc: PermissionError):
@@ -1129,6 +1137,7 @@ def create_app(root: Path | None = None) -> FastAPI:
         days, encrypted = payload.get("days"), payload.get("encrypted") is not False
         if days is not None and (type(days) is not int or not 1 <= days <= 3650):
             raise ValueError("Export everything, or the last 1–3650 days.")
+        runtime.audit.require_index()
         passphrase = backup.check_passphrase(payload.get("passphrase")) if encrypted else None
         require_passkey(session, "activity_export", "", payload)
         ticket = secrets.token_urlsafe(32)

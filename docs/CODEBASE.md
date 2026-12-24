@@ -6,7 +6,7 @@ lives, and the invariants that changes must preserve. The user-facing
 behaviour is documented in [README.md](../README.md); credential handling is
 documented in [CREDENTIAL_SECURITY.md](CREDENTIAL_SECURITY.md).
 
-*Last reviewed for package version **1.0.3** (passkey-only sign-in, vault, backups),
+*Last reviewed for package version **1.0.4** (passkey-only sign-in, vault, backups),
 2026-12-24.* Update this file
 whenever a change alters the architecture, an API, a stored file, or an
 invariant listed below.
@@ -207,7 +207,7 @@ data keys: the first encrypts, all decrypt.
 | `review-settings.json` | `read/write` | `api_key` only | Review provider/model/thresholds |
 | `reviews.enc`, `review-alerts.enc`, `push-review-alerts.enc` | secure | yes | Review results; per-grant alerted scores |
 | `review-revocations.json`, `activity-settings.json`, `transfer-settings.json` | `read/write` | no | Ordinary settings |
-| `activity-records/` (movable), `activity-head` | `Audit` | yes | Audit records; newest sequence and hash (see §9) |
+| `activity-records/` (movable), `activity-head`, `activity-index` | `Audit` | yes | Audit records; newest sequence and hash; saved index (see §9) |
 | `push.json` | `WebPush` | no | VAPID private key, device subscriptions (needed while locked) |
 | `lan.crt`, `lan.key` | `tls.py` | no | LAN HTTPS identity (needed before sign-in) |
 | `<data dir>/update/request.json` | service → updater | no | Requested version and id only |
@@ -446,7 +446,12 @@ depending on `sudo_policy` (`runtime.sudo_consents`, in memory).
 * `activity-head` names the newest record, so a cut-off end is noticed. `open()` never fails on damage:
   problems go to `Audit.problems` (shown in the logs dialog) and are logged once as `activity_log_damaged`.
   `records()` is strict and raises instead.
-* Opening decrypts every record, so unlocking takes longer as the log grows (roughly 0.04 ms each).
+* **Unlocking never reads the whole log.** `open()` takes the newest number and hash from the head and the last file,
+  loads `activity-index`, and reads at most `INLINE` (500) records itself. A longer remainder is read by a background
+  thread; meanwhile `ready` is true, `indexed` is false, new records are appended and kept in `_tail`, and anything
+  that needs the index calls `require_index()` (`ActivityLoading`, HTTP 503). Background work must check `indexed`.
+  `checkpoint()` saves the index hourly, on shutdown and after deletions; `_drop_index()` removes it before records
+  are deleted, so a crash cannot bring them back into the lists. With a saved index, older records are checked when read, not at start.
 * In-memory indexes (`_grants`, `_summaries`, `_grant_last`, `_hashes`) make
   `session(grant_id)` and log summaries cheap; `session()` re-verifies each
   record's hash and links.
@@ -672,7 +677,7 @@ hilait serve --open          # local run on http://localhost:8765 (passkeys refu
   the usual 022 umask (this broke CI after `d008b57`, fixed in the next commit).
 * A hostile agent can capture the saved sudo password in an account it controls (see §7).
 * Releases are not signed, and the updater installs the newest matching dependencies from PyPI.
-* The audit log is decrypted completely on unlock, and deletion markers are never removed.
+* Deletion markers in the audit log are never removed, and every record is a file of its own.
 
 ---
 

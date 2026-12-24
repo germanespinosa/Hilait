@@ -10,12 +10,14 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 import secrets
 import shutil
 import stat
 import tempfile
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -25,6 +27,8 @@ from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from platformdirs import user_data_path
 
 from .clients import client_setups
+
+LOG = logging.getLogger(__name__)
 
 
 class LockedError(PermissionError):
@@ -246,6 +250,10 @@ def _missing(what: str) -> Any:
     raise KeyError(f"{what} not found.")
 
 
+class ActivityLoading(RuntimeError):
+    """The activity log is still being read after a start (HTTP 503)."""
+
+
 class Audit:
     """Encrypted append-only records with a checked hash chain.
 
@@ -254,9 +262,11 @@ class Audit:
     chain verifiable, so deletions stay visible. Damaged or missing records are reported, never fatal.
 
     While Hilait is locked nothing can be encrypted: records are held in memory and written on unlock.
+    Unlocking does not read the log; see `open`. A record is checked against the index whenever it is read.
     """
 
     HELD_LIMIT = 500
+    INLINE = 500  # records read while unlocking; more are read in the background
 
     def __init__(self, store: Store) -> None:
         self.store = store
@@ -282,41 +292,153 @@ class Audit:
         self._summaries: dict[str, dict] = {}
         self._grant_last: dict[str, datetime] = {}
         self._global: list[tuple[datetime, int]] = []
+        self._tail: list[tuple[dict, str]] = []  # recorded while the index is still being built
+        self._saved = 0  # how many records the saved index covers
+        self.problems = []
+        self.indexed = False
+        self.total = 0
 
     def open(self) -> None:
-        """Verify and index the stored records, then write what was held while locked."""
+        """Start recording, and index the stored records.
+
+        Unlocking must never wait for a long log. Up to INLINE records are read here; more are read in the
+        background while Hilait is already in use, and new records are appended meanwhile. A saved index
+        (`activity-index`) means that normally only the records since the last checkpoint need reading.
+        """
         with self.lock:
             if self.ready:
                 return
             self._reset_index()
             head = self.store.read_secure("activity-head", {})
-            found: list[str] = []
-            for sequence, record, digest, problem in self._scan():
-                if problem:
-                    found.append(f"record {sequence}: {problem}")
-                self._hashes.append(digest)
-                if record and not record.get("deleted"):
-                    self._index_record(record)
-            self.sequence = len(self._hashes)
+            newest = self._newest()
             expected = int(head.get("sequence", 0))
-            if expected > self.sequence:
-                found.append(f"records {self.sequence + 1}-{expected}: missing from the end of the log")
-                self._hashes.extend([None] * (expected - self.sequence))
-                self._hashes[-1] = head.get("hash")
-                self.sequence = expected
-            self.previous = (self._hashes[-1] or "") if self._hashes else ""
-            self.problems = found[:50]
+            last = max(newest, expected)
+            self._load_index(newest, last)
+            waiting = last - len(self._hashes)
+            background = waiting > self.INLINE
+            if background:
+                self.sequence = last
+                self.previous = (head.get("hash") if expected > newest else self._digest(newest)) or ""
+                self.total = last
+            else:
+                self._read_records(newest, expected, head)
             with self._held_lock:
                 held, self._held = self._held, []
                 self.ready = True
-            if found and found[:50] != head.get("problems", []):
-                self.write("activity_log_damaged", {}, {"problems": found[:50], "count": len(found)})
+            if not background:
+                self._report_problems(head)
             for utc, kind, context, data in held:
                 self._append(utc, kind, context, data)
             if self._held_dropped:
                 self.write("activity_not_recorded", {}, {"reason": "Too many events while Hilait was locked.",
                                                          "count": self._held_dropped})
                 self._held_dropped = 0
+        if background:
+            threading.Thread(target=self._index_in_background, args=(newest, expected, head),
+                             name="hilait-activity-index", daemon=True).start()
+
+    def _read_records(self, newest: int, expected: int, head: dict, *, pause: bool = False) -> None:
+        """Verify and index the records after those already indexed, up to the newest one at opening."""
+        found = list(self.problems)
+        first = len(self._hashes) + 1
+        if first > newest + 1 and expected > newest:
+            found.append(f"records {newest + 1}-{expected}: missing from the end of the log")
+        for sequence, record, digest, problem in self._scan(first, newest):
+            if problem:
+                found.append(f"record {sequence}: {problem}")
+            self._hashes.append(digest)
+            if record and not record.get("deleted"):
+                self._index_record(record)
+            if pause and sequence % 20 == 0:
+                time.sleep(0.004)  # leave most of the processor to whoever is using Hilait
+        if expected > len(self._hashes):
+            found.append(f"records {len(self._hashes) + 1}-{expected}: missing from the end of the log")
+            self._hashes.extend([None] * (expected - len(self._hashes)))
+            self._hashes[-1] = head.get("hash")
+        self.problems = found[:50]
+        if not pause:
+            self.sequence = len(self._hashes)
+            self.previous = (self._hashes[-1] or "") if self._hashes else ""
+            self.indexed = True
+
+    def _index_in_background(self, newest: int, expected: int, head: dict) -> None:
+        # Nothing else touches the index until `indexed` is set; new records wait in `_tail`.
+        try:
+            self._read_records(newest, expected, head, pause=True)
+            with self.lock:
+                for record, digest in self._tail:
+                    self._hashes.append(digest)
+                    self._index_record(record)
+                self._tail = []
+                self.indexed = True
+                self._report_problems(head)
+            self.checkpoint()
+        except Exception:
+            LOG.exception("The activity log could not be indexed")
+            self.problems = ["The log could not be read completely; see the server's own log. New activity is still recorded."]
+
+    def _report_problems(self, head: dict) -> None:
+        if self.problems and self.problems != head.get("problems", []):
+            self.write("activity_log_damaged", {}, {"problems": self.problems, "count": len(self.problems)})
+
+    def require_index(self) -> None:
+        if self.ready and not self.indexed:
+            raise ActivityLoading(f"The activity log is still being read ({len(self._hashes):,} of {self.total:,} records). "
+                                  "Everything else works; try this again in a moment.")
+
+    def _newest(self) -> int:
+        """The highest record number on disk."""
+        for shard in sorted((item for item in self.path.iterdir() if item.name.isdigit() and item.is_dir()), reverse=True):
+            numbers = [int(path.stem) for path in shard.iterdir() if path.suffix == ".audit" and path.stem.isdigit()]
+            if numbers:
+                return max(numbers)
+        return 0
+
+    def _digest(self, sequence: int) -> str | None:
+        """The hash of one stored record, or None if it cannot be read."""
+        try:
+            line = self._record_path(sequence).read_bytes()
+            record = self._decode(line)
+            return record["hash"] if record.get("deleted") else hashlib.sha256(line).hexdigest()
+        except (InvalidToken, ValueError, KeyError, TypeError, OSError):
+            return None
+
+    # -- the saved index ------------------------------------------------------------
+    def checkpoint(self, *, force: bool = False) -> None:
+        """Save the index if enough was recorded since the last time, so the next start need not read the log."""
+        with self.lock:
+            if not self.ready or not self.indexed or not (force or self.sequence - self._saved >= self.INLINE):
+                return
+            self.store.write_secure("activity-index", {
+                "sequence": self.sequence, "problems": self.problems,
+                "hashes": base64.b64encode(b"".join(bytes.fromhex(item or "00" * 32) for item in self._hashes)).decode(),
+                "grants": self._grants, "summaries": self._summaries,
+                "last": {grant: moment.isoformat() for grant, moment in self._grant_last.items()},
+                "global": [[moment.isoformat(), sequence] for moment, sequence in self._global]})
+            self._saved = self.sequence
+
+    def _drop_index(self) -> None:
+        """Before records are deleted: an index that still lists them must not survive a crash."""
+        self.store.path("activity-index").unlink(missing_ok=True)
+        self._saved = 0
+
+    def _load_index(self, newest: int, last: int) -> None:
+        try:
+            saved = self.store.read_secure("activity-index", None)
+            if not saved:
+                return
+            raw, count = base64.b64decode(saved["hashes"]), int(saved["sequence"])
+            hashes = [raw[start:start + 32].hex() for start in range(0, len(raw), 32)]
+            hashes = [None if item == "00" * 32 else item for item in hashes]
+            if len(hashes) != count or count > last or (0 < count <= newest and self._digest(count) != hashes[-1]):
+                return
+            grant_last = {grant: datetime.fromisoformat(moment) for grant, moment in saved["last"].items()}
+            other = [(datetime.fromisoformat(moment), sequence) for moment, sequence in saved["global"]]
+            self._grants, self._summaries = saved["grants"], saved["summaries"]
+            self._hashes, self._grant_last, self._global = hashes, grant_last, other
+            self.problems, self._saved = saved["problems"], count
+        except (InvalidToken, ValueError, KeyError, TypeError, AttributeError, OSError):
+            self._reset_index()
 
     def _directory(self, value: str) -> Path:
         if not isinstance(value, str) or not value.strip() or not Path(value).is_absolute():
@@ -349,6 +471,7 @@ class Audit:
         with self.lock:
             old_directory_retained = None
             if target != self.path:
+                self.require_index()
                 old = self.path
                 if old in target.parents or target in old.parents:
                     raise ValueError("Choose a separate activity folder outside the current one.")
@@ -419,19 +542,22 @@ class Audit:
             if os.path.exists(temporary):
                 os.unlink(temporary)
 
-    def _scan(self) -> Iterator[tuple[int, dict | None, str | None, str | None]]:
-        """Yield (sequence, record, hash of the original record, problem) for every position in the log."""
+    def _scan(self, first: int = 1, last: int | None = None) -> Iterator[tuple[int, dict | None, str | None, str | None]]:
+        """Yield (sequence, record, hash of the original record, problem) for each position in the log."""
         files: dict[int, Path] = {}
         for shard in sorted(self.path.iterdir()):
             if not shard.is_dir() or shard.is_symlink():
                 continue
+            if shard.name.isdigit() and int(shard.name) < (first - 1) // 1000:
+                continue
             for path in shard.iterdir():
                 if path.name.startswith(".record-"):
-                    path.unlink(missing_ok=True)
+                    if not self.ready:  # left by a crash; otherwise it is being written right now
+                        path.unlink(missing_ok=True)
                 elif path.suffix == ".audit" and path.stem.isdigit():
                     files[int(path.stem)] = path
-        previous: str | None = ""
-        for sequence in range(1, max(files, default=0) + 1):
+        previous: str | None = self._hashes[first - 2] if first > 1 else ""
+        for sequence in range(first, (max(files, default=0) if last is None else last) + 1):
             path, record, problem = files.get(sequence), None, None
             digest: str | None = None
             if path is None:
@@ -472,15 +598,18 @@ class Audit:
 
     # -- reading --------------------------------------------------------------------
     def grant_ids(self) -> list[str]:
+        self.require_index()
         with self.lock:
             return list(self._grants)
 
     def grant_version(self, grant_id: str) -> tuple[str, int]:
+        self.require_index()
         with self.lock:
             sequences = self._grants.get(grant_id, [])
             return str(len(sequences)), sequences[-1] if sequences else 0
 
     def log_summaries(self) -> list[dict]:
+        self.require_index()
         with self.lock:
             return [dict(summary) for summary in self._summaries.values()]
 
@@ -496,6 +625,7 @@ class Audit:
             return output
 
     def session(self, grant_id: str) -> list[dict]:
+        self.require_index()
         with self.lock:
             output = []
             for sequence in self._grants.get(grant_id, []):
@@ -520,11 +650,13 @@ class Audit:
     def replace(self, entries: list[list | None]) -> None:
         """Start the log from a backup, keeping record numbers, then add what this installation recorded so far."""
         with self.lock:
+            self.require_index()
             own = [entry for entry in self.export() if entry]
+            self._drop_index()
             for shard in list(self.path.iterdir()):
                 shutil.rmtree(shard)
             self._reset_index()
-            self.problems = []
+            self.indexed = True
             for entry in entries:
                 if entry is None:
                     self._append_marker()
@@ -559,8 +691,11 @@ class Audit:
         self._put_line(self.sequence + 1, line)
         self.sequence += 1
         self.previous = hashlib.sha256(line).hexdigest()
-        self._hashes.append(self.previous)
-        self._index_record(record)
+        if self.indexed:
+            self._hashes.append(self.previous)
+            self._index_record(record)
+        else:
+            self._tail.append(({**record, "data": None}, self.previous))
         self._write_head()
         return record
 
@@ -590,18 +725,21 @@ class Audit:
         return self._grants.pop(grant_id, [])
 
     def delete_session(self, grant_id: str) -> None:
+        self.require_index()
         with self.lock:
             summary = self._summaries.get(grant_id, {})
             sequences = self._forget(grant_id)
-        if not sequences:
-            return
+            if not sequences:
+                return
+            self._drop_index()
         self._erase(sequences)
         self.write("session_log_deleted", {}, {
             "session": grant_id, "agent": summary.get("agent"), "connection": summary.get("connection"),
             "last_activity": summary.get("lastUtc"), "records": len(sequences)})
+        self.checkpoint()
 
     def prune(self, active_grants: set[str] | None = None, *, now: datetime | None = None) -> set[str]:
-        if self.retention_days is None or not self.ready:
+        if self.retention_days is None or not self.ready or not self.indexed:
             return set()
         cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=self.retention_days)
         with self.lock:
@@ -610,6 +748,7 @@ class Audit:
             sequences = [sequence for timestamp, sequence in self._global if timestamp < cutoff]
             if not expired and not sequences:
                 return set()
+            self._drop_index()
             self._global = [item for item in self._global if item[0] >= cutoff]
             for grant in expired:
                 sequences.extend(self._forget(grant))
@@ -617,4 +756,5 @@ class Audit:
         self.write("activity_retention_applied", {}, {"retention_days": self.retention_days,
                                                       "sessions_deleted": len(expired),
                                                       "records_deleted": len(sequences)})
+        self.checkpoint()
         return expired

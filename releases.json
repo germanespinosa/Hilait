@@ -4,6 +4,7 @@
     {
       "version": "1.0.6",
       "date": "2026-12-24",
+      "commit": "36074b6c1ad2cb11d299ba31af15af0472e60fde",
       "notes": [
         "Activity reviews can use Google (Gemini): choose it in Settings → Activity review and enter a Gemini API key from Google AI Studio."
       ]

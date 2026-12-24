@@ -2,6 +2,13 @@
   "repo": "germanespinosa/Hilait",
   "releases": [
     {
+      "version": "1.0.1",
+      "date": "2026-12-24",
+      "notes": [
+        "Connecting an agent now has a tab for each client, with the exact command or configuration to copy: Claude Code, Codex, Antigravity, Cursor, OpenClaw, Hermes, Gemini CLI, VS Code & Copilot, and other MCP clients."
+      ]
+    },
+    {
       "version": "1.0.0",
       "date": "2026-12-24",
       "commit": "8e87b108f8b98fad6599b9e185559ceef926b4a0",

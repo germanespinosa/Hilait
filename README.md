@@ -118,14 +118,14 @@ Sessions on Windows SSH machines open the account's default OpenSSH shell, exact
 
 ### Hosted MCP endpoint (recommended)
 
-Hilait serves MCP itself at `https://<your Hilait address>/mcp` (Streamable HTTP), so nothing needs installing on the agent's computer. Open **Settings → Agent Access → Create agent access**, name the agent, and choose **Connect**. Copy the Claude Code command and run it once where Claude Code runs:
+Hilait serves MCP itself at `https://<your Hilait address>/mcp` (Streamable HTTP), so nothing needs installing on the agent's computer. Open **Settings → Agent Access → Create agent access**, name the agent, and choose **Connect**. The dialog has a tab for each client with the exact command or configuration to copy: Claude Code, Codex, Antigravity, Cursor, OpenClaw, Hermes, Gemini CLI, and VS Code & Copilot. For Claude Code, run the command once where it runs:
 
 ```bash
 claude mcp add --scope user --transport http hilait https://hilait.example.com/mcp --header "Authorization: Bearer <agent token>"
 claude mcp list   # hilait … ✓ Connected
 ```
 
-The same dialog offers JSON for other MCP clients that support Streamable HTTP. Every request must carry the agent token; a missing, wrong, or revoked token gets HTTP 401. The token works like a password: anyone holding it can *request* access as that agent (each request still needs your approval). Revoke it in Agent Access at any time. The hosted endpoint offers the ten machine tools below; agents cannot self-enroll through it.
+The **Other** tab has JSON for any other MCP client that supports Streamable HTTP and custom headers. Every request must carry the agent token; a missing, wrong, or revoked token gets HTTP 401. The token works like a password: anyone holding it can *request* access as that agent (each request still needs your approval). Revoke it in Agent Access at any time. The hosted endpoint offers the ten machine tools below; agents cannot self-enroll through it.
 
 ### Local bridge with self-enrollment
 

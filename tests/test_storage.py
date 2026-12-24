@@ -182,10 +182,10 @@ def test_agent_tokens_are_distinct_and_concealed(tmp_path):
     assert config["bridge"]["mcpServers"]["hilait"]["env"]["HILAIT_AGENT_TOKEN"] == token
     # The local bridge config names the server; without it the bridge would try 127.0.0.1.
     assert config["bridge"]["mcpServers"]["hilait"]["args"] == ["mcp", "--server", "https://hilait.example.com"]
-    assert config["mcpServers"]["hilait"] == {"type": "http", "url": "https://hilait.example.com/mcp",
-                                             "headers": {"Authorization": "Bearer " + token}}
-    assert config["claude_code"] == ("claude mcp add --scope user --transport http hilait https://hilait.example.com/mcp "
-                                     f'--header "Authorization: Bearer {token}"')
+    assert [client["id"] for client in config["clients"]][:6] == [
+        "claude-code", "codex", "antigravity", "cursor", "openclaw", "hermes"]
+    assert all("https://hilait.example.com/mcp" in client["text"] and token in client["text"]
+               for client in config["clients"])
 
 
 def test_remote_and_local_paths_are_bounded(tmp_path):

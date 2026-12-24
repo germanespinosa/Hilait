@@ -779,14 +779,32 @@
     box.querySelectorAll('[data-remove-passkey]').forEach(button=>button.onclick=()=>confirmDialog('Remove '+button.dataset.name,'It can no longer open Hilait, and every other browser is signed out. Confirm with a passkey you are keeping.','Remove passkey',()=>api(`/api/passkeys/${encodeURIComponent(button.dataset.removePasskey)}/delete`,'POST',{}),()=>settings('passkeys')));
   }
   function showConfig(config){
-    const json=JSON.stringify({mcpServers:config.mcpServers},null,2),bridge=JSON.stringify(config.bridge,null,2);
+    const bridge=JSON.stringify(config.bridge,null,2),clients=config.clients;
     openModal(head('Connect this agent','It reaches Hilait at its hosted MCP endpoint; nothing needs installing on the agent’s computer. The token below works like a password: anyone holding it can request access as this agent.')+
-      `<h3 class="settings-heading">Claude Code</h3><p class="setting-hint">Run this once on the computer where Claude Code runs (PowerShell, Terminal, or any shell), then check it with <code>claude mcp list</code>.</p><div class="code config-snippet">${escaped(config.claude_code)}</div><div class="actions"><button type="button" class="primary" data-copy="claude">Copy Claude Code command</button></div>
-      <h3 class="settings-heading">Other MCP clients</h3><p class="setting-hint">For clients configured with JSON that support Streamable HTTP, such as a project <code>.mcp.json</code>. Endpoint: <code>${escaped(config.url)}</code></p><div class="code config-snippet">${escaped(json)}</div><div class="actions"><button type="button" data-copy="json">Copy JSON</button></div>
-      <details class="config-alternative"><summary>Local bridge instead (needs Hilait installed on the agent’s computer)</summary><div class="code config-snippet">${escaped(bridge)}</div><div class="actions"><button type="button" data-copy="bridge">Copy bridge JSON</button></div></details>
+      `<nav class="modal-tabs client-tabs" role="tablist" aria-label="Agent client">${clients.map(c=>`<button type="button" id="client-tab-${c.id}" role="tab" data-client-tab="${c.id}" aria-controls="client-${c.id}">${escaped(c.name)}</button>`).join('')}</nav>
+      ${clients.map(c=>`<div id="client-${c.id}" role="tabpanel" aria-labelledby="client-tab-${c.id}" data-client-panel="${c.id}">
+        ${c.file?`<p class="setting-hint">File: <code>${escaped(c.file)}</code></p>`:''}<p class="setting-hint">${escaped(c.hint)}</p>
+        <div class="code config-snippet">${escaped(c.text)}</div>
+        ${c.check?`<p class="setting-hint client-check">Then check it with <code>${escaped(c.check)}</code>.</p>`:''}
+        <div class="actions"><button type="button" class="primary" data-copy="${c.id}">Copy ${c.id==='other'?'JSON':escaped(c.name)+(c.kind==='command'?' command':' configuration')}</button></div>
+        ${c.id==='other'?`<p class="setting-hint">Endpoint: <code>${escaped(config.url)}</code></p><details class="config-alternative"><summary>Local bridge instead (needs Hilait installed on the agent’s computer)</summary><div class="code config-snippet">${escaped(bridge)}</div><div class="actions"><button type="button" data-copy="bridge">Copy bridge JSON</button></div></details>`:''}
+      </div>`).join('')}
       <div class="actions"><button data-close>Done</button></div>`,false,'tall');
-    const texts={claude:config.claude_code,json,bridge};
-    $('#modal').querySelectorAll('[data-copy]').forEach(button=>button.onclick=()=>navigator.clipboard.writeText(texts[button.dataset.copy]).then(()=>toast('Copied'),()=>toast('Copy failed; select the text instead',true)));
+    const modal=$('#modal'),tabs=[...modal.querySelectorAll('[data-client-tab]')],texts={bridge,...Object.fromEntries(clients.map(c=>[c.id,c.text]))};
+    const show=id=>{
+      tabs.forEach(tab=>{const active=tab.dataset.clientTab===id;tab.classList.toggle('active',active);tab.setAttribute('aria-selected',String(active));tab.tabIndex=active?0:-1;});
+      modal.querySelectorAll('[data-client-panel]').forEach(panel=>panel.classList.toggle('hidden',panel.dataset.clientPanel!==id));
+    };
+    tabs.forEach((tab,index)=>{
+      tab.onclick=()=>show(tab.dataset.clientTab);
+      tab.onkeydown=event=>{
+        const next={ArrowLeft:index-1,ArrowRight:index+1,Home:0,End:tabs.length-1}[event.key];
+        if(next===undefined)return;
+        event.preventDefault();const target=tabs[(next+tabs.length)%tabs.length];show(target.dataset.clientTab);target.focus();
+      };
+    });
+    show(clients[0].id);
+    modal.querySelectorAll('[data-copy]').forEach(button=>button.onclick=()=>navigator.clipboard.writeText(texts[button.dataset.copy]).then(()=>toast('Copied'),()=>toast('Copy failed; select the text instead',true)));
   }
   function showPermissions(agentId){const agent=state.agents.find(a=>a.id===agentId);openModal(head(`Allowed connections · ${agent.name}`,'Normal and elevated eligibility are separate. Every connection still requires approval.')+`<form id="permissions-form">${state.profiles.map(p=>`<div class="setting-row"><strong>${escaped(p.name)}</strong><label class="toggle">${p.access_mode==='tiered'?'Normal':'Single-account'} access<input class="normal-permission" type="checkbox" value="${escaped(p.id)}" ${(p.allowed_agent_ids===null||p.allowed_agent_ids?.includes(agentId))?'checked':''}></label>${p.access_mode==='tiered'&&p.elevated_username?`<label class="toggle">Elevated access<input class="elevated-permission" type="checkbox" value="${escaped(p.id)}" ${p.elevated_allowed_agent_ids?.includes(agentId)?'checked':''}></label>`:''}</div>`).join('')}<div class="actions"><button type="button" data-close>Cancel</button><button class="primary">Save permissions</button></div></form>`,true);$('#permissions-form').onsubmit=e=>{e.preventDefault();action(()=>api(`/api/agents/${agentId}/permissions`,'POST',{connection_ids:[...$('#permissions-form').querySelectorAll('.normal-permission:checked')].map(i=>i.value),elevated_connection_ids:[...$('#permissions-form').querySelectorAll('.elevated-permission:checked')].map(i=>i.value)}),()=>settings('agents'));};}
   function authorizationDurationOptions(includeRequestOnly=false, selected='', includePermanent=true) { const choices=[['0.083333','5 minutes'],['0.25','15 minutes'],['0.5','30 minutes'],['1','1 hour'],['2','2 hours'],['4','4 hours'],['8','8 hours'],['24','24 hours']]; if(includePermanent)choices.push(['permanent','Permanent until revoked']); if(includeRequestOnly)choices.unshift(['','This request only']); return choices.map(([value,label])=>`<option value="${value}" ${value===selected?'selected':''}>${label}</option>`).join(''); }

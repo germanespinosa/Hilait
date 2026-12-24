@@ -24,6 +24,8 @@ from typing import Any, Iterator
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from platformdirs import user_data_path
 
+from .clients import client_setups
+
 
 class LockedError(PermissionError):
     """Private data was needed before a passkey unlocked it (HTTP 423)."""
@@ -233,10 +235,7 @@ class Store:
         hosted = server_url.rstrip("/") + "/mcp"
         return {
             "url": hosted,
-            "claude_code": f'claude mcp add --scope user --transport http hilait {hosted} '
-                           f'--header "Authorization: Bearer {token}"',
-            "mcpServers": {"hilait": {"type": "http", "url": hosted,
-                                      "headers": {"Authorization": f"Bearer {token}"}}},
+            "clients": client_setups(hosted, token),
             "bridge": {"mcpServers": {"hilait": {"command": "hilait",
                                                  "args": ["mcp", "--server", server_url.rstrip("/")],
                                                  "env": {"HILAIT_AGENT_TOKEN": token}}}},

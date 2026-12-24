@@ -6,7 +6,7 @@ lives, and the invariants that changes must preserve. The user-facing
 behaviour is documented in [README.md](../README.md); credential handling is
 documented in [CREDENTIAL_SECURITY.md](CREDENTIAL_SECURITY.md).
 
-*Last reviewed for package version **1.0.0** (passkey-only sign-in, vault, backups),
+*Last reviewed for package version **1.0.1** (passkey-only sign-in, vault, backups),
 2026-12-24.* Update this file
 whenever a change alters the architecture, an API, a stored file, or an
 invariant listed below.
@@ -52,6 +52,7 @@ src/hilait/
   cli.py           `hilait serve | mcp | updater`; serve prints the one-time setup link
   server.py        FastAPI app factory, Runtime wiring, all HTTP/WebSocket routes, agent tool dispatch, managed sudo
   storage.py       Store (files, data keys in memory, LockedError) and Audit (hash-chained encrypted records)
+  clients.py       Setup text per agent client for the Connect dialog
   vault.py         vault.json: passkeys and data keys sealed to them (PRF -> X25519 -> AES-GCM); add, unlock, remove
   encoding.py      b64url helpers
   backup.py        Passphrase-encrypted backup file and restore, in memory only
@@ -548,8 +549,10 @@ Agent (Bearer agent token): `POST /agent/{tool}`, and the hosted MCP endpoint
 `GET|POST|DELETE /mcp` (raw ASGI route to `RemoteMCP`; 401 without a valid
 token; the SDK session manager runs inside the FastAPI lifespan). Tool
 refusals are raised as MCP `ToolError` so agents see the reason.
-`GET /api/agents/{id}/config` returns `{url, claude_code, mcpServers (hosted
-http), bridge (stdio JSON with --server)}` built from the request's address.
+`GET /api/agents/{id}/config` returns `{url, clients, bridge (stdio JSON with
+--server)}` built from the request's address. `clients` comes from `clients.py`: one
+`{id, name, kind, file?, hint, text, check?}` per agent client, drawn as tabs by
+`showConfig` in `app.js`; add a client there and in `tests/test_clients.py`.
 
 WebSockets: `/ws/events` (state snapshot then events), `/ws/terminal/{id}`
 (client → `input` {base64|text}, `resize` {columns, rows},

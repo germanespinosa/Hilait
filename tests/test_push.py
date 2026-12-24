@@ -1,4 +1,5 @@
 """Browser (Web Push) notifications: subscription checks, RFC 8291 encryption, VAPID signing, delivery."""
+import asyncio
 import hashlib
 import hmac
 import json
@@ -132,12 +133,16 @@ async def test_pending_access_request_is_pushed(tmp_path, unlock):
     for _ in range(50):  # on_pending runs as a background task
         if service.requests:
             break
-        import asyncio; await asyncio.sleep(0.02)
+        await asyncio.sleep(0.02)
     message = json.loads(browser.decrypt(service.requests[-1].content))
     assert message["title"] == "Claude requests AlfredBackup (Single account)"
     assert message["url"] == f"/approve/{grant.id}" and "Files: None" in message["body"]
     assert service.requests[-1].headers["Urgency"] == "high"
-    sent = [r for r in runtime.audit.records() if r["kind"] == "notification_sent" and r["data"].get("channel") == "web_push"]
+    for _ in range(100):  # recorded just after the push service has answered
+        sent = [r for r in runtime.audit.records() if r["kind"] == "notification_sent" and r["data"].get("channel") == "web_push"]
+        if sent:
+            break
+        await asyncio.sleep(0.02)
     assert sent and sent[-1]["data"]["kind"] == "access_request"
 
 

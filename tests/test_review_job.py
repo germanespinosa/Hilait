@@ -106,6 +106,18 @@ async def test_stop_ends_it_at_once(job):
     assert (await client.post("/api/review-all/stop")).status_code == 200
 
 
+async def test_missing_credit_stops_at_once(job):
+    client, _, replies, _ = job
+    replies.extend([402] * 9)
+    await client.post("/api/review-all")
+    state = await finish(client)
+    assert state["done"] == 0 and "wants payment" in state["error"] and "slow down" in state["error"]
+    assert len(replies) == 8  # asked once, not again and again
+    replies.clear()  # paid
+    assert (await client.post("/api/review-all")).status_code == 200  # without saving the settings again
+    assert (await finish(client))["done"] == 3
+
+
 async def test_forbidden_key_is_not_called_wrong(job):
     client, _, replies, _ = job
     replies.append(403)

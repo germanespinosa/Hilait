@@ -1387,7 +1387,8 @@ def create_app(root: Path | None = None) -> FastAPI:
 
     @app.post("/api/review-all", dependencies=[Depends(admin)])
     async def review_all():
-        if runtime.reviewer.provider_state.get("fatal") and not runtime.reviewer.provider_ready():
+        stopped = runtime.reviewer.provider_state
+        if stopped.get("fatal") and not stopped.get("payment") and not runtime.reviewer.provider_ready():
             raise ValueError(runtime.reviewer.automatic_status() or "The model provider is unavailable right now.")
         runtime.audit.require_index()
         if not runtime.reviewer.settings()["model"]:

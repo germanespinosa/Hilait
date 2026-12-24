@@ -6,7 +6,7 @@ lives, and the invariants that changes must preserve. The user-facing
 behaviour is documented in [README.md](../README.md); credential handling is
 documented in [CREDENTIAL_SECURITY.md](CREDENTIAL_SECURITY.md).
 
-*Last reviewed for package version **1.0.8** (passkey-only sign-in, vault, backups),
+*Last reviewed for package version **1.0.9** (passkey-only sign-in, vault, backups),
 2026-12-24.* Update this file
 whenever a change alters the architecture, an API, a stored file, or an
 invariant listed below.
@@ -513,7 +513,7 @@ depending on `sudo_policy` (`runtime.sudo_consents`, in memory).
 * `server.review_batch()` drives automatic reviews. Provider failures are classified in
   `review._provider_error` (used by both model listing and reviews; it appends the
   provider's own `error.message` via `_provider_detail`, and streamed error bodies
-  are read first): 400/401/403/404 are fatal (Google reports a bad key as 400) (pause until the settings
+  are read first): 400/401/402/403/404 are fatal (Google reports a bad key as 400) (pause until the settings
   fingerprint changes; shown as `automatic_status` in `public_settings`), 429,
   5xx and transport errors back off provider-wide (5 min doubling to 6 h), and
   other errors back off only that session (`grant_backoff`). Automatic cycles

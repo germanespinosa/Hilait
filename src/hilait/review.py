@@ -27,9 +27,10 @@ class ReviewProviderError(ValueError):
     reviews until the settings change; others back off and retry.
     """
 
-    def __init__(self, message: str, *, fatal: bool) -> None:
+    def __init__(self, message: str, *, fatal: bool, payment: bool = False) -> None:
         super().__init__(message)
         self.fatal = fatal
+        self.payment = payment  # fixed at the provider, not in the settings: trying again by hand makes sense
 
 
 def _provider_detail(response: httpx.Response) -> str:
@@ -53,6 +54,9 @@ def _provider_error(exc: Exception) -> ReviewProviderError:
         if status == 401:
             return ReviewProviderError("The model provider rejected the API key (HTTP 401). "
                                        f"Update it in Settings → Activity review.{detail}", fatal=True)
+        if status == 402:  # waiting does not help: someone has to pay
+            return ReviewProviderError("The model provider wants payment before it answers (HTTP 402). Add credit or set up "
+                                       f"billing with the provider, then try again.{detail}", fatal=True, payment=True)
         if status == 403:  # often a valid key whose project or restrictions do not allow this service
             return ReviewProviderError("The model provider does not allow this API key to be used here (HTTP 403). "
                                        f"Check the key's permissions and restrictions with the provider.{detail}", fatal=True)
@@ -221,7 +225,7 @@ class Reviewer:
         if isinstance(exc, ReviewProviderError):
             previous = self.provider_state if self.provider_state.get("fingerprint") == self._fingerprint() else {}
             failures = previous.get("failures", 0) + 1
-            self.provider_state = {"fingerprint": self._fingerprint(), "fatal": exc.fatal, "message": str(exc),
+            self.provider_state = {"fingerprint": self._fingerprint(), "fatal": exc.fatal, "payment": exc.payment, "message": str(exc),
                                    "failures": failures,
                                    "retry_at": time.time() + min(BACKOFF_FIRST * 2 ** (failures - 1), BACKOFF_MAX)}
             return True

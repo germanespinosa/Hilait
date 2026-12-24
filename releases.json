@@ -2,6 +2,13 @@
   "repo": "germanespinosa/Hilait",
   "releases": [
     {
+      "version": "1.0.9",
+      "date": "2026-12-24",
+      "notes": [
+        "When the AI provider wants payment, reviews stop at once and say so, instead of trying again and again. After adding credit, just start them again."
+      ]
+    },
+    {
       "version": "1.0.8",
       "date": "2026-12-24",
       "commit": "5436b24f069211ebc2c50ea8bbc3f401ed144991",

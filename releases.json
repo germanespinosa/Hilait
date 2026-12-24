@@ -4,6 +4,7 @@
     {
       "version": "1.0.8",
       "date": "2026-12-24",
+      "commit": "5436b24f069211ebc2c50ea8bbc3f401ed144991",
       "notes": [
         "The Logs window opens at once, 25 sessions at a time, however long the activity log is. If the log has to be read again, the newest sessions come first, older ones appear by themselves, and a restart continues where it stopped."
       ]

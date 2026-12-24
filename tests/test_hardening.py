@@ -175,15 +175,15 @@ async def test_hostile_server_cannot_write_outside_the_copy_destination(tmp_path
         return server, SimpleNamespace(client=await asyncio.to_thread(dial), profile={})
 
     bad_server, bad = await connect(HostileFiles)
-    good_server, good = await connect(asyncssh.SFTPServer)
     folder = tmp_path / "transfers/agent/legacy"
     folder.mkdir(parents=True)
+    good_server, good = await connect(lambda channel: asyncssh.SFTPServer(channel, chroot=str(tmp_path)))
     (tmp_path / "outside").mkdir()
     try:
         with pytest.raises(PermissionError, match="unsafe file name"):
             await asyncio.to_thread(FileService._copy_sync, bad, None, "download", "/project", "copy", str(folder))
         with pytest.raises(PermissionError, match="unsafe file name"):
-            await asyncio.to_thread(FileService._copy_sync, bad, good, "remote", "/project", str(folder / "remote"), None)
+            await asyncio.to_thread(FileService._copy_sync, bad, good, "remote", "/project", "/transfers/agent/legacy/remote", None)
         assert not list((tmp_path / "outside").iterdir())
     finally:
         for client, server in ((bad.client, bad_server), (good.client, good_server)):

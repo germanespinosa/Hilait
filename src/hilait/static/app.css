@@ -344,6 +344,7 @@ body.modal-open { overflow: hidden; }
 .config-snippet { max-height: 220px; margin-top: 8px; overflow: auto; white-space: pre-wrap; word-break: break-all; user-select: all; }
 .client-tabs { flex-wrap: wrap; white-space: normal; overflow: visible; }
 .client-check { margin-top: 10px; }
+.activity-export { margin-top: 28px; padding-top: 20px; border-top: 1px solid var(--line); }
 .config-alternative { margin-top: 22px; }
 .config-alternative summary { cursor: pointer; color: var(--muted); font-size: var(--text-sm); }
 .modal .actions + .settings-heading { margin-top: 26px !important; }

@@ -12,6 +12,7 @@
     if (path === '/api/passkeys/policy') return {action: 'passkey_policy', target: String(body?.policy || '')};
     if (method !== 'POST') return null;
     if (path === '/api/backup') return {action: 'backup_create', target: ''};
+    if (path === '/api/activity/export') return {action: 'activity_export', target: ''};
     if (path === '/api/passkeys/invite') return {action: 'passkey_add', target: ''};
     if ((match = path.match(/^\/api\/passkeys\/([^/]+)\/delete$/))) return {action: 'passkey_delete', target: id(match[1])};
     // Moving a machine to another address would send its saved passwords there.

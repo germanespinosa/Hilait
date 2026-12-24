@@ -6,7 +6,7 @@ lives, and the invariants that changes must preserve. The user-facing
 behaviour is documented in [README.md](../README.md); credential handling is
 documented in [CREDENTIAL_SECURITY.md](CREDENTIAL_SECURITY.md).
 
-*Last reviewed for package version **1.0.2** (passkey-only sign-in, vault, backups),
+*Last reviewed for package version **1.0.3** (passkey-only sign-in, vault, backups),
 2026-12-24.* Update this file
 whenever a change alters the architecture, an API, a stored file, or an
 invariant listed below.
@@ -55,7 +55,8 @@ src/hilait/
   clients.py       Setup text per agent client for the Connect dialog
   vault.py         vault.json: passkeys and data keys sealed to them (PRF -> X25519 -> AES-GCM); add, unlock, remove
   encoding.py      b64url helpers
-  backup.py        Passphrase-encrypted backup file and restore, in memory only
+  backup.py        Passphrase-encrypted backup file and restore, in memory only; never the activity log
+  log_export.py    Streams the activity log as JSON Lines, plain or passphrase-encrypted; `hilait open-log` decrypts
   admin_auth.py    In-memory browser sessions (12 h)
   keys.py          Parse/validate uploaded SSH private keys into Paramiko keys (in memory only); generate_keypair() for generated Ed25519 keys
   setup_scripts.py Setup scripts for generated keys (POSIX sh / PowerShell: new or existing account, sudo choice) and sha512_crypt
@@ -171,7 +172,7 @@ version did; see CREDENTIAL_SECURITY.md).
 `--lan`, which binds `0.0.0.0` with the self-signed cert from `tls.py`.
 
 **Step-up checks.** `passkeys.ALWAYS` actions ask for a passkey every time (updates, sudo password, agent token approval,
-adding/removing passkeys, approval policy, backups, moving a connection that has saved passwords).
+adding/removing passkeys, approval policy, backups, activity log export, moving a connection that has saved passwords).
 `APPROVALS` ask according to the policy (`off | elevated | all`, default `elevated`).
 
 **Registration** has three steps so that a passkey is saved only after it has been used once:
@@ -222,9 +223,13 @@ matches no sealed copy gets another one while unlocked (`add_device`, at most 8)
 
 **Backups** (`backup.py`): `MAGIC + salt + nonce + AES-256-GCM(gzip(JSON))`, key from scrypt
 (n=2^17, r=8, p=1). Secrets inside are decrypted, so the content must never be written or logged.
-`restore` works only while `is_fresh` (no connections, no agents), validates before writing, and
-keeps audit record numbers because reviews refer to them. When you add a stored file, decide
-whether it belongs in `SECURE_FILES`/`PLAIN_FILES` there.
+`restore` works only while `is_fresh` (no connections, no agents) and validates before writing. The
+activity log and reviews are not backed up; `restore` still accepts files from 1.0.0-1.0.2 that hold them,
+and then keeps record numbers because reviews refer to them. When you add a stored file, decide
+whether it belongs in `BACKED_UP` there.
+
+**Activity log export** (`log_export.py`): generators only, so memory stays flat however large the log is;
+never collect the log in a list. The format is described in the module.
 
 **Transfer root** (outside the data dir): saved setting, else
 `HILAIT_TRANSFER_DIR` (absolute), else `<data dir>-transfers` as a sibling
@@ -518,7 +523,8 @@ Admin (Bearer session): `/api/notifications/ntfy` (+ `test`), `GET /api/state`,
 (+ `{id}/extend|file-access|revoke`), `GET /api/grants/{id}`,
 `POST /api/grants/{id}/{approve|reject|pause|takeover|resume|revoke}`,
 `/api/logs` (+ `{id}`, `DELETE {id}`, `{id}/export`),
-`GET|PUT /api/activity/settings`, `GET|PUT /api/transfers/settings`,
+`GET|PUT /api/activity/settings`, `POST /api/activity/export` `{days, encrypted, passphrase, passkey}` (sets a
+one-minute, single-use cookie) then `GET /api/activity/export/download`, `GET|PUT /api/transfers/settings`,
 `GET /api/transfers?path=` (list), `GET|POST|DELETE /api/transfers/file?path=`
 (download / raw-body upload, never overwrites / delete; paths relative to the
 transfer root), `POST /api/review/settings|models|{id}`,
@@ -537,7 +543,7 @@ Passkeys: `GET /api/passkeys`, `PUT /api/passkeys/policy`, `POST /api/passkeys/i
 `POST /api/passkeys/{id}/delete`, `POST /api/passkeys/challenge` `{action, target}` → `{required, options}`.
 Requests that need a check carry its answer as `passkey`.
 
-Backups: `POST /api/backup` `{passphrase, activity, passkey}` → file; `POST /api/backup/restore` with a
+Backups: `POST /api/backup` `{passphrase, passkey}` → file; `POST /api/backup/restore` with a
 raw body: one JSON line `{passphrase}`, then the file.
 
 Browser notifications: `GET /api/push` (VAPID public key, devices without
@@ -691,7 +697,8 @@ hilait serve --open          # local run on http://localhost:8765 (passkeys refu
 8. Session tokens never appear in URLs. Invitation tokens appear only in the fragment (`#setup=`, `#add=`),
    which browsers do not send to the server.
 9. The data key is never written to disk, logged, or returned; there is no way in without a passkey and no
-   recovery. Do not add one. A backup is the only other form of the data, and only under its passphrase.
+   recovery. Do not add one. A backup exists only under its passphrase. The one unencrypted way out is the activity log
+   export, which the owner must choose and confirm with a passkey.
 10. The browser UI loads nothing from third-party origins.
 11. Server-side transfer locations are chosen by Hilait, never by an agent
     or a typed approval field, and are separate per agent × machine × tier

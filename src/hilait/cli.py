@@ -3,12 +3,34 @@
 from __future__ import annotations
 
 import argparse
+import getpass
+import os
 import webbrowser
+from pathlib import Path
 
 import uvicorn
 
 from .server import create_app
 from .tls import ensure_lan_certificate
+
+
+def _open_log(parser: argparse.ArgumentParser, source: Path, target: Path | None) -> None:
+    from .log_export import unseal
+    target = target or (source.with_suffix("") if source.suffix == ".hilait" else source.with_suffix(".jsonl"))
+    if target.exists() or target == source:
+        parser.error(f"{target} already exists. Choose another name with -o.")
+    partial = target.with_name(target.name + ".part")
+    try:
+        with source.open("rb") as stream:
+            passphrase = getpass.getpass("Passphrase of the exported log: ")
+            with os.fdopen(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as output:
+                for piece in unseal(stream, passphrase):
+                    output.write(piece)
+        partial.replace(target)  # only once the whole file has been checked
+    except (OSError, ValueError) as exc:
+        partial.unlink(missing_ok=True)
+        parser.error(str(exc))
+    print(f"Wrote {target}. It is not encrypted.")
 
 
 def main() -> None:
@@ -32,9 +54,14 @@ def main() -> None:
     remove = updater_sub.add_parser("uninstall", help="remove the update helper")
     remove.add_argument("--unit", default="hilait.service")
     remove.add_argument("--data-dir")
+    open_log = sub.add_parser("open-log", help="decrypt an activity log exported with a passphrase")
+    open_log.add_argument("file", type=Path)
+    open_log.add_argument("-o", "--output", type=Path, help="default: the same name without .hilait")
     args = parser.parse_args()
+    if args.command == "open-log":
+        _open_log(parser, args.file, args.output)
+        return
     if args.command == "updater":
-        import os
         import sys
         from .updates import detect, install_updater, uninstall_updater
         if not sys.platform.startswith("linux") or not hasattr(os, "geteuid") or os.geteuid() != 0:

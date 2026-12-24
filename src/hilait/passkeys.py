@@ -43,7 +43,7 @@ APPROVALS = {"grant_approve", "sudo_approve", "authorization_create", "authoriza
              "authorization_file_access"}
 # These always ask: they expose credentials, change who can sign in, let in a new agent, or replace the running code.
 ALWAYS = {"hilait_update", "sudo_password", "passkey_add", "passkey_delete", "passkey_policy", "connection_address",
-          "backup_create", "agent_token_approve"}
+          "backup_create", "agent_token_approve", "activity_export"}
 ALG_ES256, ALG_EDDSA, ALG_RS256 = -7, -8, -257
 FLAG_UP, FLAG_UV, FLAG_AT = 0x01, 0x04, 0x40
 

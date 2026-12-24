@@ -563,6 +563,7 @@
     const updateDays=()=>{const custom=form.retention.value==='custom';$('#activity-custom-days').classList.toggle('hidden',!custom);form.days.required=custom;};
     form.retention.onchange=updateDays;updateDays();
     form.onsubmit=e=>{e.preventDefault();const days=form.retention.value==='forever'?null:form.retention.value==='custom'?Number(form.days.value):Number(form.retention.value);const payload={directory:form.directory.value.trim(),retention_days:days};let result;const save=async()=>{result=await api('/api/activity/settings','PUT',payload);return result;};const after=()=>{settings('storage');toast(result.old_directory_retained?`Activity moved; check the old folder at ${result.old_directory_retained}`:result.sessions_deleted?`Activity settings saved · ${result.sessions_deleted} session logs deleted`:'Activity settings saved',!!result.old_directory_retained);};if(days!==null&&(saved.retention_days===null||days<saved.retention_days)){confirmDialog('Apply activity retention','Saving will permanently delete completed activity older than the selected period, along with its review results. Active sessions are retained.','Save and delete old activity',save,after);}else action(save,after);};
+    activityExport(box);
   }
   const sizeLabel=bytes=>bytes<1024?`${bytes} B`:bytes<1048576?`${(bytes/1024).toFixed(1)} KB`:bytes<1073741824?`${(bytes/1048576).toFixed(1)} MB`:`${(bytes/1073741824).toFixed(1)} GB`;
   async function transferSettings(path=''){
@@ -733,6 +734,24 @@
     $('#ntfy-test').onclick=async()=>{try{await api('/api/notifications/ntfy/test','POST',{});toast('Test notification sent');}catch(error){toast(error.message,true);}};
     pushSection(box);
   }
+  function activityExport(box) {
+    const section=document.createElement('section');section.className='activity-export';
+    section.innerHTML=`<h3 class="settings-heading">Export the activity log</h3><p class="setting-hint">Saves the log as JSON Lines: one event per line, with terminal output as text. Backups do not include it.</p>
+      <form id="activity-export-form" class="form-grid"><label>Period<select name="days"><option value="">Everything</option><option value="7">Last 7 days</option><option value="30">Last 30 days</option><option value="90">Last 90 days</option><option value="365">Last year</option></select></label>
+      <label>File<select name="format"><option value="encrypted">Encrypted with a passphrase</option><option value="plain">Unencrypted, for other software</option></select></label>
+      <div class="full form-grid" data-encrypted>${field('Passphrase (at least 20 characters)','passphrase','','text','minlength="20" autocomplete="off" spellcheck="false" class="full"')}<p class="setting-hint full">Open the file later with <code>hilait open-log</code> and this passphrase. <button type="button" id="export-suggest">Suggest a strong one</button></p></div>
+      <p class="review-status full hidden" data-plain><strong>Anyone who gets this file can read it.</strong> It contains everything your agents saw and typed, including any passwords or keys that appeared in terminals or files.</p>
+      <p id="export-error" class="form-error full hidden" role="alert"></p><div class="actions full"><button class="primary">Export</button></div></form>`;
+    box.append(section);
+    const form=$('#activity-export-form'),encrypted=()=>form.elements.format.value==='encrypted';
+    const show=()=>{form.querySelector('[data-encrypted]').classList.toggle('hidden',!encrypted());form.querySelector('[data-plain]').classList.toggle('hidden',encrypted());form.passphrase.required=encrypted();form.passphrase.disabled=!encrypted();};
+    form.elements.format.onchange=show;show();
+    $('#export-suggest').onclick=()=>{form.passphrase.value=suggestPassphrase();toast('Write it down before you export');};
+    form.onsubmit=async event=>{event.preventDefault();const button=form.querySelector('.actions button'),error=$('#export-error');error.classList.add('hidden');button.disabled=true;
+      try{const ready=await api('/api/activity/export','POST',{days:form.days.value?Number(form.days.value):null,encrypted:encrypted(),...(encrypted()?{passphrase:form.passphrase.value}:{})});
+        const link=document.createElement('a');link.href=ready.url;link.download='';link.click();toast('Export started; your browser is saving the file');}
+      catch(problem){error.textContent=problem.message;error.classList.remove('hidden');}finally{button.disabled=false;}};
+  }
   // ---- Settings → Backup: one encrypted file, made and opened in the server's memory ----
   function suggestPassphrase() {
     // 30 random characters without look-alikes: almost 150 random bits.
@@ -742,7 +761,7 @@
   async function readError(response){const data=await response.json().catch(()=>({}));return new Error(data.error||data.detail||`Request failed (${response.status})`);}
   function backupSettings(box) {
     if(state.canRestore){
-      box.innerHTML=`<h3 class="settings-heading">Restore from a backup</h3><p class="setting-hint">Brings back the connections, credentials, agents, settings and activity log saved in a Hilait backup file. They are encrypted under this server's own passkeys. This is possible only on a new installation, before you add a connection or an agent.</p>
+      box.innerHTML=`<h3 class="settings-heading">Restore from a backup</h3><p class="setting-hint">Brings back the connections, credentials, agents and settings saved in a Hilait backup file. They are encrypted under this server's own passkeys. This is possible only on a new installation, before you add a connection or an agent.</p>
         <form id="restore-form" class="form-grid"><label class="full">Backup file<input name="file" type="file" accept=".hilait" required></label>${field('Passphrase of the backup','passphrase','','password','required autocomplete="off" class="full"')}<p id="restore-error" class="form-error full hidden" role="alert"></p><div class="actions full"><button class="primary">Restore</button></div></form>`;
       const form=$('#restore-form');form.onsubmit=async event=>{event.preventDefault();const button=form.querySelector('button'),error=$('#restore-error');button.disabled=true;button.textContent='Restoring…';error.classList.add('hidden');
         try{const response=await fetch('/api/backup/restore',{method:'POST',headers:{Authorization:'Bearer '+token},body:new Blob([JSON.stringify({passphrase:form.passphrase.value})+'\n',form.file.files[0]])});
@@ -750,15 +769,14 @@
         catch(problem){error.textContent=problem.message;error.classList.remove('hidden');button.disabled=false;button.textContent='Restore';}};
       return;
     }
-    box.innerHTML=`<h3 class="settings-heading">Create a backup</h3><p class="setting-hint">One encrypted file with your connections, saved passwords and keys, agents, settings and activity log. Use it to set up Hilait again on a new server. Hilait keeps no copy: save the file somewhere safe, such as a USB drive.</p>
+    box.innerHTML=`<h3 class="settings-heading">Create a backup</h3><p class="setting-hint">One encrypted file with your connections, saved passwords and keys, agents and settings. Use it to set up Hilait again on a new server. Hilait keeps no copy: save the file somewhere safe, such as a USB drive.</p>
       <p class="review-status"><strong>The passphrase protects everything in the file.</strong> Anyone who gets the file can guess at it offline, so make it long, and store it apart from the file. Without it the backup cannot be opened.</p>
       <form id="backup-form" class="form-grid">${field('Passphrase (at least 20 characters)','passphrase','','text','required minlength="20" autocomplete="off" spellcheck="false" class="full"')}<div class="full"><button type="button" id="backup-suggest">Suggest a strong one</button></div>${field('Type it again','again','','text','required autocomplete="off" spellcheck="false" class="full"')}
-      <label class="toggle setting-row full">Include the activity log<input name="activity" type="checkbox" checked></label>
-      <p class="setting-hint full">Not included: your passkeys, files in the transfer folder, and private keys that a connection reads from a path on this server.</p><p id="backup-error" class="form-error full hidden" role="alert"></p><div class="actions full"><button type="submit" class="primary">Create backup</button></div></form>`;
+      <p class="setting-hint full">Not included: the activity log (export it in Activity storage), your passkeys, files in the transfer folder, and private keys that a connection reads from a path on this server.</p><p id="backup-error" class="form-error full hidden" role="alert"></p><div class="actions full"><button type="submit" class="primary">Create backup</button></div></form>`;
     const form=$('#backup-form');$('#backup-suggest').onclick=()=>{form.passphrase.value=suggestPassphrase();form.again.value='';toast('Write it down, then type it again below');form.again.focus();};
     form.onsubmit=async event=>{event.preventDefault();const button=form.querySelector('[type=submit]'),error=$('#backup-error');error.classList.add('hidden');button.disabled=true;
       try{if(form.passphrase.value!==form.again.value)throw new Error('The two passphrases are different.');
-        const body=await window.HilaitPasskey.attach('/api/backup','POST',{passphrase:form.passphrase.value,activity:form.activity.checked},rawApi);
+        const body=await window.HilaitPasskey.attach('/api/backup','POST',{passphrase:form.passphrase.value},rawApi);
         const response=await fetch('/api/backup',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(body)});if(!response.ok)throw await readError(response);
         const link=document.createElement('a');link.href=URL.createObjectURL(await response.blob());link.download=response.headers.get('Content-Disposition')?.match(/filename="([^"]+)"/)?.[1]||'hilait-backup.hilait';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),60000);form.reset();toast('Backup created');}
       catch(problem){error.textContent=problem.message;error.classList.remove('hidden');}finally{button.disabled=false;}};
@@ -772,7 +790,7 @@
       ${only?'<p class="review-status" role="alert"><strong>You have only one passkey.</strong> Add a second one on another device or a security key now.</p>':''}
       <div class="setting-list">${current.passkeys.map(item=>`<div class="setting-row"><div><strong>${escaped(item.name)}</strong><small>${escaped(item.origin)} · added ${escaped(new Date(item.created_utc).toLocaleString())}${item.last_used_utc?` · last used ${escaped(new Date(item.last_used_utc).toLocaleString())}`:''}</small></div>${only?'':`<div class="actions"><button class="danger" data-remove-passkey="${escaped(item.id)}" data-name="${escaped(item.name)}">Remove</button></div>`}</div>`).join('')}</div>
       <div class="actions"><button id="passkey-add-here" class="primary">Add a passkey on this device</button><button id="passkey-add-elsewhere">Add from another device or address…</button></div>
-      <h3 class="settings-heading">Confirm approvals with a passkey</h3><p class="setting-hint">Approving a new agent, adding or removing passkeys, updates, typing a sudo password and moving a machine that has saved passwords always ask. Rejecting, pausing, revoking and taking over never ask.</p>
+      <h3 class="settings-heading">Confirm approvals with a passkey</h3><p class="setting-hint">Approving a new agent, adding or removing passkeys, updates, exporting the activity log, typing a sudo password and moving a machine that has saved passwords always ask. Rejecting, pausing, revoking and taking over never ask.</p>
       <form id="passkey-policy-form" class="form-grid"><label>Ask for<select name="policy">${Object.entries(policies).map(([value,label])=>`<option value="${value}" ${value===current.policy?'selected':''}>${label}</option>`).join('')}</select></label><div class="actions full"><button class="primary">Save</button></div></form>`;
     $('#passkey-policy-form').onsubmit=async e=>{e.preventDefault();try{await api('/api/passkeys/policy','PUT',{policy:e.target.policy.value});toast('Passkey settings saved');passkeySettings();}catch(error){toast(error.message,true);}};
     const invite=async()=>(await api('/api/passkeys/invite','POST',{})).token;

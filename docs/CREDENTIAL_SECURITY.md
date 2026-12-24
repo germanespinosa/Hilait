@@ -13,8 +13,8 @@ This describes Hilait 1.0 with the service configuration in [`deploy/hilait.serv
 | --- | --- |
 | The disk, a snapshot or a copy of the data folder | Nothing private. They see ordinary settings, agent names, passkey names and addresses, and notification addresses. |
 | The web address | The sign-in page. A passkey signature cannot be guessed, and nothing else signs in. |
-| A stolen browser session | Up to 12 hours of access as you, but no saved password: moving a machine to another address, backups, new passkeys, updates and sudo passwords ask for the passkey again. They can use your saved machines. |
-| A backup file | As many offline guesses at the passphrase as they can afford. |
+| A stolen browser session | Up to 12 hours of access as you, but no saved password: moving a machine to another address, backups, activity log exports, new passkeys, updates and sudo passwords ask for the passkey again. They can use your saved machines. |
+| A backup file or an encrypted activity log export | As many offline guesses at the passphrase as they can afford. |
 | Root, or the `hilait` account, on a running unlocked server | Everything. |
 | Root while it is locked | Nothing at first, but root can change the program and wait for you to unlock it. |
 
@@ -87,6 +87,13 @@ A backup contains the saved credentials, so it is only as strong as its passphra
 more) goes through scrypt with 128 MiB of memory per guess, and the file is sealed with AES-256-GCM. Hilait builds and
 opens backups in memory and never writes the unencrypted content to disk. Creating one needs a passkey check. Restoring
 works only while no connection or agent exists, and re-encrypts everything under the new server's data key.
+
+## Activity log exports
+
+Backups leave out the activity log. Exporting it needs a passkey check and is itself recorded. The log is read, encrypted
+and sent one piece at a time, without a temporary file; an encrypted export uses the same passphrase protection as a
+backup, and a damaged or cut-off file does not open. An **unencrypted** export has no protection once it leaves Hilait. The
+download uses a random cookie that works once, for one minute, and is not readable by page scripts.
 
 ## Sudo passwords
 

@@ -70,9 +70,9 @@ This copies a small standard-library updater to `/usr/local/lib/hilait-updater/`
 
 ### Back up and move to a new server
 
-**Settings → Backup** creates one encrypted file with your connections, saved passwords and keys, agents, settings and, if you want, the activity log. It asks for your passkey and a passphrase of at least 20 characters. The file is built in the server's memory and sent to your browser; Hilait keeps no copy and never writes it unencrypted. Save it somewhere safe, such as a USB drive, and keep the passphrase apart from it: anyone with the file can guess at the passphrase offline.
+**Settings → Backup** creates one encrypted file with your connections, saved passwords and keys, agents and settings. It asks for your passkey and a passphrase of at least 20 characters. The file is built in the server's memory and sent to your browser; Hilait keeps no copy and never writes it unencrypted. Save it somewhere safe, such as a USB drive, and keep the passphrase apart from it: anyone with the file can guess at the passphrase offline.
 
-To restore, install Hilait on the new server, create a new passkey, and choose **Restore from a backup** before adding any connection or agent. Everything comes back as it was, encrypted under the new server's passkeys, and your agents keep working with the same tokens if the address is the same. Not included: passkeys, files in the transfer folder, and private keys that a connection reads from a path on the server.
+To restore, install Hilait on the new server, create a new passkey, and choose **Restore from a backup** before adding any connection or agent. Everything in it comes back as it was, encrypted under the new server's passkeys, and your agents keep working with the same tokens if the address is the same. Not included: the activity log ([export it separately](#export-the-activity-log)), passkeys, files in the transfer folder, and private keys that a connection reads from a path on the server.
 
 ### Browser notifications
 
@@ -96,7 +96,7 @@ Some synced passkeys return a different unlock value on another device. If that 
 
 Removing a passkey signs out every other browser and switches new data to a new key. A copy of your data made *before* that can still be opened with the removed passkey.
 
-Choose when approvals ask for a passkey: never, for **elevated access and sudo** (the default), or for **every approval**. Each check is tied to one action, works once, and expires after two minutes. Approving a new agent's token request, adding or removing passkeys, updates, backups, typing a sudo password, and moving a machine with saved passwords to another address always ask. Rejecting, pausing, revoking, and taking over never ask.
+Choose when approvals ask for a passkey: never, for **elevated access and sudo** (the default), or for **every approval**. Each check is tied to one action, works once, and expires after two minutes. Approving a new agent's token request, adding or removing passkeys, updates, backups, exporting the activity log, typing a sudo password, and moving a machine with saved passwords to another address always ask. Rejecting, pausing, revoking, and taking over never ask.
 
 ## Use the workspace
 
@@ -181,6 +181,15 @@ Managed sudo runs in the account the agent already controls. An agent that sets 
 Hilait encrypts audit records and links them with a SHA-256 hash chain. Each record is stored in its own numbered file under `activity-records/`, with 1,000 files per subfolder. Records include sign-ins and failed attempts, changes to connections, trusted host keys, agents and settings, access decisions, terminal bytes, file operations, transfer outcomes, and managed sudo outcomes. Human terminal keystrokes are redacted because they may contain passwords; SSH login and sudo passwords are never deliberately placed in audit records. The hash chain and an encrypted note of the newest record reveal edited, missing or reordered records; Hilait reports them in the Logs window and keeps working. Someone who controls the running server account can still rewrite the log. Ended session logs can be deleted from the Logs window; each deletion leaves a marker and a record of which session was removed. Export a session as readable JSON with instructions for another AI reviewer to assess it.
 
 **Settings → Activity storage** lets an administrator move the encrypted record folder to an absolute path on the Hilait server and choose how long to retain activity. The destination must be a new folder or an empty private folder owned by the service account. Hilait copies and verifies the records before switching, while the encryption key and record index remain in the main data directory. Retention defaults to forever. A finite period deletes complete sessions only when their last activity is older than the period; active sessions are protected. Old non-session events and review results for deleted sessions are also removed. Cleanup runs when settings are saved and hourly afterward.
+
+#### Export the activity log
+
+**Settings → Activity storage → Export the activity log** saves everything, or a recent period, after asking for your passkey. The log is read and sent piece by piece, so its size does not matter. Choose one of:
+
+- **Encrypted with a passphrase.** Open it on any computer with the `hilait` package: `hilait open-log hilait-activity-<date>.jsonl.hilait`.
+- **Unencrypted, for other software.** Treat this file as sensitive: it holds everything your agents saw and typed.
+
+Both hold JSON Lines: one event per line with `sequence`, `utc`, `kind`, `context` and `data`. Output that is valid UTF-8 appears as `text`, anything else as `base64`. Review results follow as `review_result` lines, and a complete file ends with an `export_finished` line.
 
 In **Settings → Activity review**, choose **Local / Ollama**, **OpenAI**, **Anthropic**, or **Grok (xAI)**, enter an API key when required, connect to list available models, and select one. The default endpoints are `http://localhost:11434/v1`, `https://api.openai.com/v1`, `https://api.anthropic.com/v1`, and `https://api.x.ai/v1`; hosted providers require HTTPS. For Google's Gemini API, choose **OpenAI** and set the server URL to `https://generativelanguage.googleapis.com/v1beta/openai` with a Gemini API key from Google AI Studio (Vertex AI needs short-lived OAuth tokens and is not supported yet). If the provider refuses a request, its own error message is shown. Keys are encrypted locally and are never returned to the browser after saving. **On demand** reviews start from session-log context menus or **Review all pending**; **Automatic** reviews run as activity is recorded.
 

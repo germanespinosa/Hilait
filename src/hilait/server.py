@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import asyncio
 import base64
 import json
@@ -20,11 +21,11 @@ from typing import Any
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.routing import Route
 
-from . import __version__, backup
+from . import __version__, backup, log_export
 from .agents import AGENT_WARNING, ELEVATED_WARNING, ENDED, AgentRuntime, login_profile
 from .admin_auth import AdminAuth
 from .enrollment import AgentEnrollment
@@ -45,6 +46,7 @@ from .updater import VERSION_PATTERN, version_key
 
 STATIC = Path(__file__).parent / "static"
 ENROLLMENT_WAIT_SECONDS = 20
+EXPORT_COOKIE = "hilait-export"
 LOG = logging.getLogger(__name__)
 
 
@@ -348,7 +350,7 @@ def create_app(root: Path | None = None) -> FastAPI:
                 raise ValueError("Choose a version from the list.")
             return target, True  # changes the code that holds every credential
         if action in {"passkey_add", "passkey_delete", "passkey_policy", "connection_address", "backup_create",
-                      "agent_token_approve"}:
+                      "agent_token_approve", "activity_export"}:
             return target, True
         raise ValueError("Unknown passkey action.")
 
@@ -1117,14 +1119,53 @@ def create_app(root: Path | None = None) -> FastAPI:
             return await asyncio.to_thread(runtime.save_activity_settings,
                                            payload.get("directory"), payload.get("retention_days"), set(reviewing))
 
+    # The browser saves the download itself, so a large log never sits in the page's memory. A plain navigation
+    # cannot send the session, so a one-time cookie that lasts a minute stands in for it.
+    export_ticket: dict = {}
+
+    @app.post("/api/activity/export")
+    async def prepare_activity_export(payload: dict, request: Request, response: Response,
+                                      session: str = Depends(admin_session)):
+        days, encrypted = payload.get("days"), payload.get("encrypted") is not False
+        if days is not None and (type(days) is not int or not 1 <= days <= 3650):
+            raise ValueError("Export everything, or the last 1–3650 days.")
+        passphrase = backup.check_passphrase(payload.get("passphrase")) if encrypted else None
+        require_passkey(session, "activity_export", "", payload)
+        ticket = secrets.token_urlsafe(32)
+        export_ticket.clear()
+        export_ticket.update(hash=hashlib.sha256(ticket.encode()).hexdigest(), expires=time.monotonic() + 60,
+                             days=days, passphrase=passphrase)
+        response.headers["Cache-Control"] = "no-store"
+        response.set_cookie(EXPORT_COOKIE, ticket, max_age=60, path="/api/activity/export", httponly=True,
+                            samesite="strict", secure=public_url(request).startswith("https"))
+        return {"url": "/api/activity/export/download"}
+
+    @app.get("/api/activity/export/download")
+    async def download_activity_export(request: Request):
+        digest = hashlib.sha256(request.cookies.get(EXPORT_COOKIE, "").encode()).hexdigest()
+        if not export_ticket or time.monotonic() > export_ticket["expires"] or not secrets.compare_digest(
+                digest, export_ticket["hash"]):
+            raise HTTPException(401, "This download has expired. Start the export again.")
+        wanted = dict(export_ticket)
+        export_ticket.clear()
+        runtime.require_ready()
+        runtime.audit.write("activity_exported", {}, {"days": wanted["days"], "encrypted": bool(wanted["passphrase"])})
+        pieces = log_export.export(runtime.audit, runtime.reviewer.results(), wanted["days"])
+        name, kind = f"hilait-activity-{utc_now()[:10]}.jsonl", "application/x-ndjson"
+        if wanted["passphrase"]:
+            pieces, name, kind = log_export.seal(pieces, wanted["passphrase"]), name + ".hilait", "application/octet-stream"
+        result = StreamingResponse(pieces, media_type=kind, headers={
+            "Cache-Control": "no-store", "Content-Disposition": f'attachment; filename="{name}"'})
+        result.delete_cookie(EXPORT_COOKIE, path="/api/activity/export")
+        return result
+
     @app.post("/api/backup")
     async def create_backup(payload: dict, session: str = Depends(admin_session)):
         """One encrypted file with every connection, credential, agent and setting. Built in memory only."""
         passphrase = backup.check_passphrase(payload.get("passphrase"))  # before spending the passkey check
         require_passkey(session, "backup_create", "", payload)
-        activity = payload.get("activity") is not False
-        blob = await asyncio.to_thread(backup.create, runtime.store, runtime.audit, passphrase, activity=activity)
-        runtime.audit.write("backup_created", {}, {"bytes": len(blob), "activity": activity})
+        blob = await asyncio.to_thread(backup.create, runtime.store, runtime.audit, passphrase)
+        runtime.audit.write("backup_created", {}, {"bytes": len(blob)})
         return Response(blob, media_type="application/octet-stream", headers={
             "Cache-Control": "no-store",
             "Content-Disposition": f'attachment; filename="hilait-backup-{utc_now()[:10]}.hilait"'})

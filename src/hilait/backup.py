@@ -1,4 +1,7 @@
-"""Encrypted backups: everything needed to rebuild this Hilait on a new server, in one file.
+"""Encrypted backups: everything needed to rebuild this Hilait on a new server, in one small file.
+
+The activity log and its reviews are not included; log_export.py exports them. Backups made by 1.0.0 to 1.0.2
+may contain them, and `restore` still brings them back.
 
 The file is made and opened in memory only; no unencrypted copy ever reaches the disk. It is locked with a
 passphrase, not with a passkey, because it must open on a server that has never seen the old passkeys.
@@ -29,9 +32,10 @@ MAGIC = b"HILAIT-BACKUP-1\n"
 MIN_PASSPHRASE = 20
 MAX_FILE = 256 * 1024 * 1024
 MAX_CONTENT = 2 * 1024 * 1024 * 1024
+BACKED_UP = ("known-hosts.json", "authorizations.json", "ntfy.enc", "passkey-settings.enc")
+# Restored when an older backup has them.
 PLAIN_FILES = ("review-revocations.json",)
-SECURE_FILES = ("known-hosts.json", "authorizations.json", "ntfy.enc", "reviews.enc", "review-alerts.enc",
-                "push-review-alerts.enc", "passkey-settings.enc")
+SECURE_FILES = BACKED_UP + ("reviews.enc", "review-alerts.enc", "push-review-alerts.enc")
 _one_at_a_time = threading.Lock()  # each key derivation uses 128 MiB
 
 
@@ -53,7 +57,7 @@ def seal(content: dict, passphrase: str) -> bytes:
     packed = gzip.compress(json.dumps(content, ensure_ascii=False, separators=(",", ":")).encode(), 6)
     header = MAGIC + salt + nonce
     if len(packed) + len(header) + 16 > MAX_FILE:
-        raise ValueError("The backup would be too large. Leave out the activity log, or delete old session logs first.")
+        raise ValueError("The backup is too large.")
     return header + AESGCM(_key(passphrase, salt)).encrypt(nonce, packed, header)
 
 
@@ -78,8 +82,8 @@ def _swap(item: dict, names: tuple[str, ...], change) -> dict:
     return {**item, **{name: change(item[name]) for name in names if item.get(name)}}
 
 
-def create(store: Store, audit: Audit, passphrase: str, *, activity: bool = True) -> bytes:
-    """Collect everything and return the encrypted file."""
+def create(store: Store, audit: Audit, passphrase: str) -> bytes:
+    """Collect everything except the activity log and return the encrypted file."""
     check_passphrase(passphrase)
     review = store.read("review-settings.json", {})
     content = {
@@ -89,9 +93,9 @@ def create(store: Store, audit: Audit, passphrase: str, *, activity: bool = True
         "review": _swap(review, ("api_key",), store.decrypt),
         "push": store.read("push.json", {}),
         "retention_days": audit.retention_days,
-        "plain": {name: store.read(name, None) for name in PLAIN_FILES},
-        "secure": {name: store.read_secure(name, None) for name in SECURE_FILES},
-        "activity": audit.export() if activity else None,
+        "plain": {},
+        "secure": {name: store.read_secure(name, None) for name in BACKED_UP},
+        "activity": None,
     }
     return seal(content, passphrase)
 

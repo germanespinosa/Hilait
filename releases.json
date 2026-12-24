@@ -4,6 +4,7 @@
     {
       "version": "1.0.4",
       "date": "2026-12-24",
+      "commit": "081b92d0338b7d22ac3fe2a8284aea463dd3d7a0",
       "notes": [
         "Signing in no longer waits for the activity log, however long it is. The log is indexed in the background once, and later starts reuse that index."
       ]

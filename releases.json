@@ -4,6 +4,7 @@
     {
       "version": "1.0.3",
       "date": "2026-12-24",
+      "commit": "2beed6ff40e066ec9d78d2f354c33c91b3ae2d37",
       "notes": [
         "Export the activity log in Settings → Activity storage: everything or a recent period, encrypted with a passphrase or unencrypted for use with other software. Any size works.",
         "Backups no longer include the activity log, so they stay small. Backups you already made can still be restored."

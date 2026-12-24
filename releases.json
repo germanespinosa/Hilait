@@ -4,7 +4,7 @@
     {
       "version": "1.0.0",
       "date": "2026-12-24",
-      "commit": "0000000000000000000000000000000000000000",
+      "commit": "8e87b108f8b98fad6599b9e185559ceef926b4a0",
       "notes": [
         "Passkeys are the only way in. A new installation prints a one-time setup link, and nothing works until you create your passkey. There are no codes, tokens or passwords to guess, and no recovery: add a second passkey as your backup.",
         "Your data is encrypted with a key that only your passkeys can release. After every restart Hilait is locked until you sign in, and it can notify your phone when that happens.",

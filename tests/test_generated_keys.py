@@ -161,10 +161,10 @@ def test_unix_script_creates_account_installs_key_and_password_sudo(tmp_path):
         assert result.returncode == 0, result.stdout + result.stderr
         home = Path(subprocess.run(["getent", "passwd", user], capture_output=True, text=True).stdout.split(":")[5])
         keys = home / ".ssh" / "authorized_keys"
-        assert keys.read_text().splitlines() == [public]
+        assert keys.read_text(encoding="utf-8").splitlines() == [public]
         assert oct(keys.stat().st_mode & 0o777) == "0o600" and oct((home / ".ssh").stat().st_mode & 0o777) == "0o700"
         sudoers = Path(f"/etc/sudoers.d/hilait-{user}")
-        assert sudoers.read_text().strip().endswith(f"{user} ALL=(ALL:ALL) ALL") and oct(sudoers.stat().st_mode & 0o777) == "0o440"
+        assert sudoers.read_text(encoding="utf-8").strip().endswith(f"{user} ALL=(ALL:ALL) ALL") and oct(sudoers.stat().st_mode & 0o777) == "0o440"
         # sudo accepts the password Hilait generated (fed on stdin the way Hilait's managed sudo does) ...
         ok = subprocess.run(["sudo", "-u", user, "sh", "-c", f"printf '%s\\n' '{password}' | sudo -k -S -p '' id -u"],
                             capture_output=True, text=True, timeout=30)
@@ -175,7 +175,7 @@ def test_unix_script_creates_account_installs_key_and_password_sudo(tmp_path):
         # Running it again is safe: the key is not duplicated and choosing "no sudo" removes Hilait's rule.
         again = run_script(script, "2\n\n1\n", tmp_path)
         assert again.returncode == 0, again.stdout + again.stderr
-        assert keys.read_text().splitlines() == [public] and not sudoers.exists()
+        assert keys.read_text(encoding="utf-8").splitlines() == [public] and not sudoers.exists()
         assert "already installed" in again.stdout and "Removed the sudo rule" in again.stdout
     finally:
         subprocess.run(["userdel", "-r", user], capture_output=True)
@@ -197,7 +197,7 @@ def test_unix_script_existing_account_passwordless_needs_typed_yes(tmp_path):
         assert new_account.returncode != 0 and "already exists" in new_account.stderr
         done = run_script(script, "2\n\n3\nyes\n", tmp_path)
         assert done.returncode == 0, done.stdout + done.stderr
-        assert "NOPASSWD: ALL" in Path(f"/etc/sudoers.d/hilait-{user}").read_text()
+        assert "NOPASSWD: ALL" in Path(f"/etc/sudoers.d/hilait-{user}").read_text(encoding="utf-8")
         shadow = subprocess.run(["getent", "shadow", user], capture_output=True, text=True).stdout
         assert "$6$" not in shadow  # passwordless sudo never touches the existing account's password
         ok = subprocess.run(["sudo", "-u", user, "sudo", "-n", "id", "-u"], capture_output=True, text=True, timeout=30)

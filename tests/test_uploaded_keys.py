@@ -74,7 +74,7 @@ async def test_upload_is_encrypted_hidden_and_replaced_with_revision_bump(tmp_pa
         stored = runtime.store.profile(public["id"])
         assert "PRIVATE KEY" not in stored["private_key_data"]
         assert runtime.store.decrypt(stored["private_key_data"]).strip() == first.strip()
-        assert "PRIVATE KEY" not in (tmp_path / "data" / "connections.json").read_text()
+        assert "PRIVATE KEY" not in (tmp_path / "data" / "connections.json").read_text(encoding="utf-8")
         state = (await client.get("/api/state", headers=headers)).text
         assert "PRIVATE KEY" not in state and stored["private_key_data"] not in state
         assert runtime.store.public_profile(stored, agent=True).keys() == {"id", "name", "platform", "capabilities"}

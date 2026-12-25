@@ -115,7 +115,7 @@ async def test_transfer_area_api(tmp_path, unlock):
             (root / "agent-a" / "link").symlink_to(tmp_path / "outside.txt")
             removed = await client.delete("/api/transfers/file", params={"path": "agent-a/link"}, headers=headers)
             assert removed.status_code == 200
-            assert (tmp_path / "outside.txt").read_text() == "keep"
+            assert (tmp_path / "outside.txt").read_text(encoding="utf-8") == "keep"
     kinds = {record["kind"] for record in runtime.audit.records()}
     assert {"transfer_settings_changed", "transfer_file_uploaded", "transfer_file_downloaded",
             "transfer_item_deleted"} <= kinds

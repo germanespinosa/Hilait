@@ -116,7 +116,7 @@ def test_updater_installs_restarts_and_reports(tmp_path):
     pip = next(c for c in system.commands if c[1:3] == ["-m", "pip"])
     assert pip[-1] == f"https://github.com/hilait-dev/Hilait/archive/{'9' * 40}.zip"
     assert not (tmp_path / "update" / "request.json").exists()
-    assert json.loads((tmp_path / "status" / "status.json").read_text())["phase"] == "done"
+    assert json.loads((tmp_path / "status" / "status.json").read_text(encoding="utf-8"))["phase"] == "done"
 
 
 def test_updater_install_failure_does_not_restart(tmp_path):
@@ -150,15 +150,15 @@ def test_installer_writes_units_and_marker(tmp_path):
         transfer_dir=str(tmp_path / "hilait-transfers"),
         health_url="http://127.0.0.1:8765/health", unit_dir=tmp_path / "units", lib_dir=tmp_path / "lib",
         config_path=tmp_path / "etc" / "updater.json", status_dir=tmp_path / "status", systemctl=False)
-    path_unit = (tmp_path / "units" / "hilait-update.path").read_text()
+    path_unit = (tmp_path / "units" / "hilait-update.path").read_text(encoding="utf-8")
     assert f"PathChanged={tmp_path / 'data' / 'update' / 'request.json'}" in path_unit
-    service = (tmp_path / "units" / "hilait-update.service").read_text()
+    service = (tmp_path / "units" / "hilait-update.service").read_text(encoding="utf-8")
     assert f"{tmp_path / 'lib' / 'updater.py'} --config {tmp_path / 'etc' / 'updater.json'}" in service
-    assert json.loads((tmp_path / "etc" / "updater.json").read_text())["repo"] == "hilait-dev/Hilait"
-    assert (tmp_path / "lib" / "updater.py").read_text() == Path(updates_module.__file__).with_name("updater.py").read_text()
-    assert json.loads((tmp_path / "status" / "updater.json").read_text())["updater_version"] == UPDATER_VERSION
+    assert json.loads((tmp_path / "etc" / "updater.json").read_text(encoding="utf-8"))["repo"] == "hilait-dev/Hilait"
+    assert (tmp_path / "lib" / "updater.py").read_text(encoding="utf-8") == Path(updates_module.__file__).with_name("updater.py").read_text(encoding="utf-8")
+    assert json.loads((tmp_path / "status" / "updater.json").read_text(encoding="utf-8"))["updater_version"] == UPDATER_VERSION
     assert len(written) == 5 and restart is True
-    dropin = (tmp_path / "units" / "hilait.service.d" / "hilait-transfers.conf").read_text()
+    dropin = (tmp_path / "units" / "hilait.service.d" / "hilait-transfers.conf").read_text(encoding="utf-8")
     assert f"ReadWritePaths={tmp_path / 'hilait-transfers'}" in dropin
     assert (tmp_path / "hilait-transfers").is_dir() and (tmp_path / "hilait-transfers").stat().st_mode & 0o777 == 0o700
     # Re-running is idempotent and needs no restart.
@@ -170,12 +170,12 @@ def test_installer_writes_units_and_marker(tmp_path):
 
 
 def test_passkey_step_covers_updates():
-    script = (Path(updates_module.__file__).parent / "static" / "passkey.js").read_text()
+    script = (Path(updates_module.__file__).parent / "static" / "passkey.js").read_text(encoding="utf-8")
     assert "path === '/api/update'" in script and "hilait_update" in script
 
 
 def test_release_notes_are_paged_ten_at_a_time():
-    script = (Path(__file__).resolve().parents[1] / "src/hilait/static/app.js").read_text()
+    script = (Path(__file__).resolve().parents[1] / "src/hilait/static/app.js").read_text(encoding="utf-8")
     assert "const RELEASE_PAGE=10;" in script
     for marker in ('id="release-pager"', 'id="release-older"', 'id="release-newer"', 'releases.slice(page*RELEASE_PAGE'):
         assert marker in script
@@ -187,7 +187,7 @@ def test_updater_opens_transfer_folder_before_restart_and_ignores_service_settin
     (tmp_path / "transfer-settings.json").write_text(json.dumps({"directory": "/etc/systemd/system/evil.service.d"}))
     result = updater_for(tmp_path, system).apply()
     assert result["phase"] == "done"
-    dropin = (tmp_path / "units" / "hilait.service.d" / "hilait-transfers.conf").read_text()
+    dropin = (tmp_path / "units" / "hilait.service.d" / "hilait-transfers.conf").read_text(encoding="utf-8")
     assert dropin.endswith(f"ReadWritePaths={tmp_path / 'transfers'}\n") and "evil" not in dropin
     reload_at = system.commands.index(["systemctl", "daemon-reload"])
     assert reload_at < system.commands.index(["systemctl", "restart", "hilait.service"])
@@ -209,23 +209,23 @@ def test_updater_refreshes_itself_only_from_a_newer_copy(tmp_path, monkeypatch):
     updater = Updater({"python": "py", "unit": "hilait.service", "data_dir": str(tmp_path)}, run=Run())
     shipped.write_text(f"UPDATER_VERSION = {UPDATER_VERSION}\n# same version")
     updater.refresh_self()
-    assert target.read_text() == "current"
+    assert target.read_text(encoding="utf-8") == "current"
     shipped.write_text(f"UPDATER_VERSION = {UPDATER_VERSION + 1}\n# newer")
     updater.refresh_self()
-    assert "newer" in target.read_text()
+    assert "newer" in target.read_text(encoding="utf-8")
 
 
 def test_connect_retry_after_trusting_host_key_tolerates_closed_dialog():
     # Trusting a new host key replaces the connect dialog, then retries the connection;
     # the retry must not assume the connect dialog's error line still exists.
-    script = (Path(__file__).resolve().parents[1] / "src/hilait/static/app.js").read_text()
+    script = (Path(__file__).resolve().parents[1] / "src/hilait/static/app.js").read_text(encoding="utf-8")
     assert "$('#connect-error')?.classList.add('hidden')" in script
     assert "$('#connect-error').classList" not in script
 
 
 def test_phone_session_navigation_is_wired():
     root = Path(__file__).resolve().parents[1] / "src/hilait/static"
-    script, page = (root / "app.js").read_text(), (root / "index.html").read_text()
+    script, page = (root / "app.js").read_text(encoding="utf-8"), (root / "index.html").read_text(encoding="utf-8")
     assert 'id="open-sessions"' in page and 'id="open-session-list"' in page
     for marker in ("function renderOpenSessions()", "function machineSheet(profile)", "if (open) machineSheet(profile); else connect(profile.id)",
                    "'+ New session'", "if(narrow())"):
@@ -242,10 +242,10 @@ def test_updater_never_writes_where_the_service_can_plant_links(tmp_path):
     for name in (f".status.{os.getpid()}.tmp", "status.json"):
         (tmp_path / "update" / name).symlink_to(victim)
     assert updater.apply()["phase"] == "done"
-    assert victim.read_text() == "untouched" and victim.stat().st_uid == owner
+    assert victim.read_text(encoding="utf-8") == "untouched" and victim.stat().st_uid == owner
 
 
 def test_only_1_0_and_later_are_published():
-    releases = json.loads((Path(__file__).resolve().parents[1] / "releases.json").read_text())["releases"]
+    releases = json.loads((Path(__file__).resolve().parents[1] / "releases.json").read_text(encoding="utf-8"))["releases"]
     assert releases and all(int(r["version"].split(".")[0]) >= 1 for r in releases)
     assert releases[0]["version"] == __version__

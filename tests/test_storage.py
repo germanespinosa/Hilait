@@ -105,7 +105,7 @@ def test_activity_folder_move_preserves_chain_and_rejects_nonempty_target(tmp_pa
         audit.update_settings(str(occupied), 30)
     with pytest.raises(ValueError, match="dedicated"):
         audit.update_settings(str(root), 30)
-    assert (occupied / "unrelated.txt").read_text() == "keep"
+    assert (occupied / "unrelated.txt").read_text(encoding="utf-8") == "keep"
 
     destination = tmp_path / "other-disk" / "activity"
     settings = audit.update_settings(str(destination), 30)
@@ -177,7 +177,7 @@ def test_agent_tokens_are_distinct_and_concealed(tmp_path):
     assert store.agent_for_token(token)["id"] == first["id"]
     with pytest.raises(KeyError):
         store.agent_for_token("invalid")
-    assert token not in store.path("agents.json").read_text()
+    assert token not in store.path("agents.json").read_text(encoding="utf-8")
     config = store.agent_config(first["id"], "https://hilait.example.com/")
     assert config["bridge"]["mcpServers"]["hilait"]["env"]["HILAIT_AGENT_TOKEN"] == token
     # The local bridge config names the server; without it the bridge would try 127.0.0.1.

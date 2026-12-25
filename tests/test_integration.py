@@ -77,7 +77,7 @@ async def test_ssh_host_trust_terminal_sftp_and_agent_scope(tmp_path, fixture_se
         runtime.agents.change(pending,"Approved","Test resume")
         await runtime.agents.release(agent,pending.id)
         assert pending.session_id not in runtime.sessions.sessions
-        assert all(token not in path.read_text() for path in runtime.audit.path.rglob("*.audit"))
+        assert all(token not in path.read_text(encoding="utf-8") for path in runtime.audit.path.rglob("*.audit"))
     finally:
         for session_id in list(runtime.sessions.sessions):
             await runtime.sessions.close(session_id)

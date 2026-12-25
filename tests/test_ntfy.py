@@ -38,7 +38,7 @@ async def test_ntfy_settings_delivery_and_protected_decision(tmp_path, monkeypat
         assert saved.status_code == 200, saved.text
         assert saved.json()["has_token"] is True
         assert "ntfy-secret-token" not in saved.text
-        assert "ntfy-secret-token" not in (tmp_path / "data" / "ntfy.enc").read_text()
+        assert "ntfy-secret-token" not in (tmp_path / "data" / "ntfy.enc").read_text(encoding="utf-8")
         assert (await client.post("/api/notifications/ntfy/test", headers=admin)).json() == {"sent": True}
         purpose = "Inspect the selected machine, verify service health, and report findings without modifying its files or settings."
         grant = await runtime.agents.request(agent, "machine-1", purpose, "Remote")

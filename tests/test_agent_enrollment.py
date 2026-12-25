@@ -158,5 +158,5 @@ def test_mcp_bootstrap_stores_token_without_exposing_it_to_agent(tmp_path, unloc
         assert [entry["id"] for entry in call("connections")] == ["machine"]
         credential_files = list((tmp_path / "client" / "agent-clients").glob("*.json"))
         assert len(credential_files) == 1
-        saved = json.loads(credential_files[0].read_text())
+        saved = json.loads(credential_files[0].read_text(encoding="utf-8"))
         assert "token" in saved and "pending" not in saved

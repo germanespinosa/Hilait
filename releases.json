@@ -4,7 +4,7 @@
     {
       "version": "1.0.11",
       "date": "2026-12-25",
-      "commit": "",
+      "commit": "88f9764df7c35f1e42cc4342c6b6d1254aeebbce",
       "notes": [
         "Hilait's code now lives at github.com/hilait-dev/Hilait. Updates come from there.",
         "Clicking the Hilait logo opens hilait.org in a new tab."

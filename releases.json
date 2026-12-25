@@ -4,7 +4,7 @@
     {
       "version": "1.0.13",
       "date": "2026-12-25",
-      "commit": "",
+      "commit": "feb28c407399f83dea666a275b28692146b6f8c6",
       "notes": [
         "Reviewing a very long session no longer loads all of it into memory, which could make the server stop Hilait and leave it locked. Sessions over the review limit are skipped right away and the run goes on."
       ]

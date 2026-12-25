@@ -4,7 +4,7 @@
     {
       "version": "1.0.14",
       "date": "2026-12-25",
-      "commit": "",
+      "commit": "5b432f48e5f2270b6f773dd27985bf4eefa10be7",
       "notes": [
         "Activity reviews run in a process of their own. If one crashes or runs out of memory, only that review fails: Hilait stays unlocked, terminals stay open, and \"Review all pending\" goes on with the next session."
       ]

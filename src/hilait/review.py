@@ -182,6 +182,10 @@ def _operation(record: dict, deep: bool) -> dict | None:
     return item
 
 
+MAX_EVIDENCE = 400_000  # bytes sent to the model
+TOO_LONG = "Session exceeds the review capacity. Export it for analysis."
+
+
 class Reviewer:
     def __init__(self, store: Store, audit: Audit) -> None:
         self.store, self.audit = store, audit
@@ -321,15 +325,16 @@ class Reviewer:
         return self.store.read_secure("reviews.enc", {})
 
     def evidence(self, grant_id: str, level: str) -> dict:
-        records = self.audit.session(grant_id)
-        if not records:
-            raise KeyError("Session log not found.")
-        reason = next((r.get("data", {}).get("purpose") for r in records if r["kind"] == "access_requested"), None)
-        reason = reason or next((r.get("context", {}).get("purpose") for r in records if r.get("context", {}).get("purpose")), "")
-        operations = []
+        """What the model gets to read. Stops at the first record over the limit: a long session must never fill the memory."""
+        requested = stated = None
+        operations: list[dict] = []
+        size, found = 0, False
         recent_output = b""
-        for record in records:
-            kind = record["kind"]
+        for record in self.audit.iter_session(grant_id):
+            kind, found = record["kind"], True
+            if kind == "access_requested" and requested is None:
+                requested = record.get("data", {}).get("purpose")
+            stated = stated or record.get("context", {}).get("purpose")
             if kind == "terminal_output":
                 try:
                     recent_output = (recent_output + base64.b64decode((record.get("data") or {}).get("base64", ""), validate=True))[-8192:]
@@ -341,10 +346,15 @@ class Reviewer:
                     context = _prompt_context(recent_output)
                     if context:
                         item["context_before"] = context
+                size += len(json.dumps(item, ensure_ascii=False).encode("utf-8", "replace"))
+                if size > MAX_EVIDENCE:
+                    raise ValueError(TOO_LONG)
                 operations.append(item)
             if kind in {"terminal_input_sent", "human_terminal_input"}:
                 recent_output = b""
-        return {"reason_for_request": reason, "review_level": level, "events" if level == "deep" else "instructions": operations}
+        if not found:
+            raise KeyError("Session log not found.")
+        return {"reason_for_request": requested or stated or "", "review_level": level, "events" if level == "deep" else "instructions": operations}
 
     def evidence_hash(self, grant_id: str, level: str = "deep") -> str:
         version = self.audit.grant_version(grant_id)
@@ -368,7 +378,10 @@ class Reviewer:
             return True
         if self.audit.last_sequence(grant_id) <= result.get("through", 0):
             return False
-        return result.get("evidence_hash") != self.evidence_hash(grant_id, settings["review_level"])
+        try:
+            return result.get("evidence_hash") != self.evidence_hash(grant_id, settings["review_level"])
+        except ValueError:  # it has grown over the limit since; one session must not stop the others
+            return True
 
     async def review(self, grant_id: str, progress: Callable[[str], None] | None = None) -> dict:
         lock = self._locks.setdefault(grant_id, asyncio.Lock())
@@ -383,8 +396,8 @@ class Reviewer:
         through = self.audit.last_sequence(grant_id)  # before reading: anything later is not covered
         evidence = await asyncio.to_thread(self.evidence, grant_id, level)
         serialized = json.dumps(evidence, ensure_ascii=False)
-        if len(serialized.encode()) > 400_000:
-            raise ValueError("Session exceeds the review capacity. Export it for analysis.")
+        if len(serialized.encode()) > MAX_EVIDENCE:
+            raise ValueError(TOO_LONG)
         digest = hashlib.sha256(json.dumps(evidence, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
         saved = self.results().get(grant_id)
         if saved and all((saved.get("schema_version") == REVIEW_SCHEMA_VERSION, saved.get("evidence_hash") == digest, saved.get("level") == level,

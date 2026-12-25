@@ -802,11 +802,17 @@ class Audit:
             return output
 
     def session(self, grant_id: str) -> list[dict]:
+        with self.lock:
+            return list(self.iter_session(grant_id))
+
+    def iter_session(self, grant_id: str) -> Iterator[dict]:
+        """The records of one session, one at a time: a session can be larger than the server's memory."""
         if grant_id not in self._begun:
             self.require_index()
         with self.lock:
-            output = []
-            for sequence in sorted(self._grants.get(grant_id, [])):
+            sequences = sorted(self._grants.get(grant_id, []))
+        for sequence in sequences:
+            with self.lock:
                 path = self._record_path(sequence)
                 _private_file(path)
                 line = path.read_bytes()
@@ -815,8 +821,7 @@ class Audit:
                 record = self._decode(line)
                 if record["sequence"] != sequence or (record.get("context") or {}).get("grant") != grant_id:
                     raise ValueError("Audit record chain is damaged.")
-                output.append(record)
-            return output
+            yield record
 
     # -- backups ----------------------------------------------------------------------
     def export(self) -> list[list | None]:

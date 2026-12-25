@@ -69,12 +69,12 @@ async def test_activity_settings_api_moves_records_and_prunes_reviews(tmp_path, 
 def test_evidence_hash_reuses_unchanged_session_index(tmp_path, monkeypatch):
     store, audit = recorded_session(tmp_path)
     reviewer = Reviewer(store, audit)
-    session = audit.session
+    session = audit.iter_session
     reads = []
     def counted(grant):
         reads.append(grant)
         return session(grant)
-    monkeypatch.setattr(audit, "session", counted)
+    monkeypatch.setattr(audit, "iter_session", counted)
     original = reviewer.evidence_hash("grant-1")
     assert reviewer.evidence_hash("grant-1") == original
     assert reads == ["grant-1"]

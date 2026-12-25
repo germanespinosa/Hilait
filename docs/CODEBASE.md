@@ -6,7 +6,7 @@ lives, and the invariants that changes must preserve. The user-facing
 behaviour is documented in [README.md](../README.md); credential handling is
 documented in [CREDENTIAL_SECURITY.md](CREDENTIAL_SECURITY.md).
 
-*Last reviewed for package version **1.0.12** (passkey-only sign-in, vault, backups),
+*Last reviewed for package version **1.0.13** (passkey-only sign-in, vault, backups),
 2026-12-24.* Update this file
 whenever a change alters the architecture, an API, a stored file, or an
 invariant listed below.
@@ -503,6 +503,8 @@ depending on `sudo_policy` (`runtime.sudo_consents`, in memory).
   short preceding prompt/menu excerpt from `_prompt_context`), scores
   `safety` and `purpose_alignment`. **Deep** adds outputs and file results
   and scores `correctness`.
+* A session can be larger than the server's memory. `evidence()` reads it with `Audit.iter_session()` and stops at
+  `MAX_EVIDENCE`; never collect a whole session before checking its size.
 * Results are strictly validated (integers 0–10, rationales, summary ≤500,
   ≤8 findings with labels wrong|unnecessary|problematic|dangerous,
   evidence_refs limited to real sequences) and cached by

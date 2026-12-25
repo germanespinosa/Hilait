@@ -129,3 +129,28 @@ async def test_forbidden_key_is_not_called_wrong(job):
 def iter_events(events):
     seen = [events.get_nowait() for _ in range(events.qsize())]
     return [event for event in seen if event["type"] == "review_job"]
+
+
+def test_a_session_too_long_to_review_is_not_read_to_its_end(tmp_path, monkeypatch):
+    from hilait import review
+    from hilait.storage import Audit
+    from test_storage import open_store
+    import base64
+    import pytest
+
+    audit = Audit(open_store(tmp_path))
+    context = {"grant": "long", "agent": "Ada", "agentId": "a", "connection": "Box", "purpose": "Repair"}
+    audit.write("access_requested", context, {"purpose": "Repair"})
+    for _ in range(60):
+        audit.write("terminal_output", context, {"base64": base64.b64encode(b"x" * 1000).decode()})
+    monkeypatch.setattr(review, "MAX_EVIDENCE", 5_000)
+    seen, decode = [], audit._decode
+    monkeypatch.setattr(audit, "_decode", lambda line: seen.append(1) or decode(line))
+    reviewer = review.Reviewer(audit.store, audit)
+    with pytest.raises(ValueError, match="review capacity"):
+        reviewer.evidence("long", "deep")
+    assert len(seen) < 10
+    assert reviewer.evidence("long", "light")["reason_for_request"] == "Repair"
+    settings = reviewer.settings()
+    grown = {"level": settings["review_level"], "provider": settings["provider"], "model": settings["model"], "through": 1}
+    assert reviewer.outdated("long", grown, settings)

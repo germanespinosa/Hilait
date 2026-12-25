@@ -23,7 +23,7 @@ import httpx
 from . import __version__
 from .updater import COMMIT_PATTERN, STATUS_DIR, UPDATER_VERSION, VERSION_PATTERN, ensure_transfer_access, version_key
 
-REPO = "germanespinosa/Hilait"
+REPO = "hilait-dev/Hilait"
 RELEASES_URL = f"https://raw.githubusercontent.com/{REPO}/main/releases.json"
 CACHE_SECONDS = 600
 ACTIVE_PHASES = {"queued", "checking", "installing", "restarting", "rolling_back"}

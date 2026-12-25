@@ -37,7 +37,7 @@ RECORD_SIZE = 4096
 # Push services used by Chrome/Edge/Android (FCM), Firefox, Safari/iOS and Windows.
 PUSH_HOST_SUFFIXES = ("fcm.googleapis.com", "android.googleapis.com", "push.services.mozilla.com",
                       "push.apple.com", "notify.windows.com")
-VAPID_SUBJECT = "https://github.com/germanespinosa/Hilait"
+VAPID_SUBJECT = "https://github.com/hilait-dev/Hilait"
 
 
 def _hmac(key: bytes, data: bytes) -> bytes:

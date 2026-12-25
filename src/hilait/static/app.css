@@ -47,6 +47,9 @@ a { color: var(--accent); }
 .machines-pane { padding: 24px 14px 14px; background: var(--panel); }
 .sessions-pane { padding: 26px 12px 14px; background: var(--pane); }
 .brand { display: flex; align-items: center; gap: 11px; margin: 0 5px 24px; }
+.brand-link { display: flex; align-items: center; gap: 11px; color: inherit; text-decoration: none; border-radius: var(--radius); }
+.brand-link:hover strong { color: var(--accent); }
+.brand-link:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
 .brand img { width: 42px; height: 42px; border-radius: var(--radius); }
 .brand strong { font-size: 21px; font-weight: 700; letter-spacing: -.03em; }
 .brand .brand-action { margin-left: auto; }

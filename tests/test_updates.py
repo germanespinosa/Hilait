@@ -102,7 +102,7 @@ def updater_for(tmp_path, system, version="9.9.9"):
     folder = tmp_path / "update"
     folder.mkdir(exist_ok=True)
     (folder / "request.json").write_text(json.dumps({"id": "a" * 32, "version": version}))
-    config = {"python": "/opt/hilait-venv/bin/python", "unit": "hilait.service", "repo": "germanespinosa/Hilait",
+    config = {"python": "/opt/hilait-venv/bin/python", "unit": "hilait.service", "repo": "hilait-dev/Hilait",
               "data_dir": str(tmp_path), "health_url": "http://127.0.0.1:8765/health",
               "unit_dir": str(tmp_path / "units"), "status_dir": str(tmp_path / "status"), "transfer_dir": str(tmp_path / "transfers")}
     return Updater(config, run=system.run, fetch=system.fetch, sleep=lambda s: None)
@@ -114,7 +114,7 @@ def test_updater_installs_restarts_and_reports(tmp_path):
     assert result["phase"] == "done" and result["from_version"] == "0.1.58"
     assert ["systemctl", "restart", "hilait.service"] in system.commands
     pip = next(c for c in system.commands if c[1:3] == ["-m", "pip"])
-    assert pip[-1] == f"https://github.com/germanespinosa/Hilait/archive/{'9' * 40}.zip"
+    assert pip[-1] == f"https://github.com/hilait-dev/Hilait/archive/{'9' * 40}.zip"
     assert not (tmp_path / "update" / "request.json").exists()
     assert json.loads((tmp_path / "status" / "status.json").read_text())["phase"] == "done"
 
@@ -154,7 +154,7 @@ def test_installer_writes_units_and_marker(tmp_path):
     assert f"PathChanged={tmp_path / 'data' / 'update' / 'request.json'}" in path_unit
     service = (tmp_path / "units" / "hilait-update.service").read_text()
     assert f"{tmp_path / 'lib' / 'updater.py'} --config {tmp_path / 'etc' / 'updater.json'}" in service
-    assert json.loads((tmp_path / "etc" / "updater.json").read_text())["repo"] == "germanespinosa/Hilait"
+    assert json.loads((tmp_path / "etc" / "updater.json").read_text())["repo"] == "hilait-dev/Hilait"
     assert (tmp_path / "lib" / "updater.py").read_text() == Path(updates_module.__file__).with_name("updater.py").read_text()
     assert json.loads((tmp_path / "status" / "updater.json").read_text())["updater_version"] == UPDATER_VERSION
     assert len(written) == 5 and restart is True

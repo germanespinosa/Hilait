@@ -1,6 +1,6 @@
 # Hilait
 
-[![Test and package](https://github.com/germanespinosa/Hilait/actions/workflows/ci.yml/badge.svg)](https://github.com/germanespinosa/Hilait/actions/workflows/ci.yml)
+[![Test and package](https://github.com/hilait-dev/Hilait/actions/workflows/ci.yml/badge.svg)](https://github.com/hilait-dev/Hilait/actions/workflows/ci.yml)
 
 **A human-in-the-loop SSH workspace you can run with Python.** Hilait serves a local web interface for interactive terminals, remote files, and controlled access for AI agents. It runs on Windows, Linux, and macOS. The server owns SSH credentials; agents receive a named, limited MCP configuration and must state their purpose before requesting a machine.
 
@@ -21,14 +21,14 @@ hilait serve --open
 To install straight from GitHub **without Git installed**:
 
 ```bash
-python -m pip install 'https://github.com/germanespinosa/Hilait/archive/refs/heads/main.zip'
+python -m pip install 'https://github.com/hilait-dev/Hilait/archive/refs/heads/main.zip'
 hilait serve --open
 ```
 
 The `git+https://...` form also works, but it requires the `git` executable on the server:
 
 ```bash
-python -m pip install git+https://github.com/germanespinosa/Hilait.git
+python -m pip install git+https://github.com/hilait-dev/Hilait.git
 hilait serve --open
 ```
 

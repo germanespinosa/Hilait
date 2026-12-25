@@ -48,3 +48,8 @@ def test_both_pages_load_the_password_eye():
     static = Path(server_module.__file__).parent / "static"
     for page in ("index.html", "approve.html"):
         assert '<script src="/static/reveal.js?v={{VERSION}}"></script>' in (static / page).read_text(encoding="utf-8")
+
+
+def test_the_logo_opens_the_website_without_leaving_the_workspace():
+    page = (Path(server_module.__file__).parent / "static" / "index.html").read_text(encoding="utf-8")
+    assert '<a class="brand-link" href="https://hilait.org" target="_blank" rel="noopener noreferrer"' in page

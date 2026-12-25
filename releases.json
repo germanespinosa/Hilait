@@ -1,6 +1,15 @@
 {
-  "repo": "germanespinosa/Hilait",
+  "repo": "hilait-dev/Hilait",
   "releases": [
+    {
+      "version": "1.0.11",
+      "date": "2026-12-25",
+      "commit": "",
+      "notes": [
+        "Hilait's code now lives at github.com/hilait-dev/Hilait. Updates come from there.",
+        "Clicking the Hilait logo opens hilait.org in a new tab."
+      ]
+    },
     {
       "version": "1.0.10",
       "date": "2026-12-25",

@@ -182,6 +182,15 @@ Hilait encrypts audit records and links them with a SHA-256 hash chain. Each rec
 
 **Settings → Activity storage** lets an administrator move the encrypted record folder to an absolute path on the Hilait server and choose how long to retain activity. The destination must be a new folder or an empty private folder owned by the service account. Hilait copies and verifies the records before switching, while the encryption key and record index remain in the main data directory. Retention defaults to forever. A finite period deletes complete sessions only when their last activity is older than the period; active sessions are protected. Old non-session events and review results for deleted sessions are also removed. Cleanup runs when settings are saved and hourly afterward.
 
+#### Reports
+
+**Agent session logs → Report** shows how your agents are used and how they behave. Filter by period, agent, and machine; click an agent's name to see only that agent.
+
+- **Usage:** sessions, session time, commands, and terminal output over time, an agent-by-agent comparison, machines, working hours, file actions, and sudo requests.
+- **Behavior:** average review scores, actions flagged in reviews, how sessions ended, takeovers and errors, and the reviewed sessions with the lowest scores.
+
+**Show numbers** turns every chart into a table. Session time runs from the opening of the connection to its last activity, waiting included. Commands are the lines an agent sent to the terminal. Scores and flags cover reviewed sessions only. Deleted sessions disappear from the report too.
+
 #### Export the activity log
 
 **Settings → Activity storage → Export the activity log** saves everything, or a recent period, after asking for your passkey. The log is read and sent piece by piece, so its size does not matter. Choose one of:

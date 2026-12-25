@@ -2,6 +2,15 @@
   "repo": "germanespinosa/Hilait",
   "releases": [
     {
+      "version": "1.0.10",
+      "date": "2026-12-25",
+      "commit": "",
+      "notes": [
+        "The Logs window has a Report tab: usage and behavior of your agents as charts. Break it down by agent, machine and period; see sessions, time, commands, machines and working hours, plus review scores, flagged actions, how sessions ended and which ones are worth a look. Every chart can also be shown as numbers.",
+        "Sessions recorded before this version are counted once in the background after the update, newest first. Hilait stays fully usable meanwhile."
+      ]
+    },
+    {
       "version": "1.0.9",
       "date": "2026-12-24",
       "commit": "e018221ee9236b012d5559826ff54afd4eace6b5",

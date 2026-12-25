@@ -6,7 +6,7 @@ lives, and the invariants that changes must preserve. The user-facing
 behaviour is documented in [README.md](../README.md); credential handling is
 documented in [CREDENTIAL_SECURITY.md](CREDENTIAL_SECURITY.md).
 
-*Last reviewed for package version **1.0.9** (passkey-only sign-in, vault, backups),
+*Last reviewed for package version **1.0.10** (passkey-only sign-in, vault, backups),
 2026-12-24.* Update this file
 whenever a change alters the architecture, an API, a stored file, or an
 invariant listed below.
@@ -78,6 +78,7 @@ src/hilait/
   static/          Browser UI (no framework, no build step except the xterm bundle)
     index.html     Main workspace shell (CSP: self only); {{VERSION}}/{{BUILD}} substituted by server
     app.js         Entire workspace UI (~100 KB IIFE): login, machines, sessions, settings dialogs, logs, reviews
+    report.js      Report tab of the Logs window: filters, groups and draws the rows of /api/report (own SVG/HTML charts, no library)
     app.css, theme.css, theme.js   Styling and light/dark mode (theme.js runs before paint)
     terminal-entry.js  Source for vendor/xterm.js bundle; exposes window.HilaitTerminal(+Appearance)
     terminal.css   Terminal pane styling
@@ -459,6 +460,15 @@ depending on `sudo_policy` (`runtime.sudo_consents`, in memory).
   use and `_summarize_again()` renews the summaries from a few records per session. Never make a format change reread the log.
 * `GET /api/logs?limit=&before=` returns one page. Building it must not read records: `Reviewer.outdated()` compares the
   session's `lastSequence` with the review's `through` and hashes the evidence only when they differ.
+* **Reports never read the log.** `_index_record()` also calls `_tally()`, which keeps counts per session in
+  `_summaries[grant]["stats"]` (names in `STATS`; numbers and times only, any record order, each record exactly once).
+  Records indexed without counts (before 1.0.10, or by an older `STATS_VERSION`) are listed in `_uncounted` and counted by
+  `_count_statistics()` in the background, newest first, saved every 20,000 records; `indexed` stays true meanwhile.
+  `statistics()` leaves out sessions that are not counted completely and returns `loading` progress. When `_tally()`
+  changes, raise `STATS_VERSION`. Forgetting a session drops its counts with its summary.
+* `GET /api/report` joins those counts with `reviews.enc`: one row per session, for the page to filter and group in the
+  viewer's time zone. In `report.js`, agents keep their colour whatever is filtered (`--tone-1…5` in `app.css`, checked for
+  colour-blind viewers in both themes; the rest are grey), and names are only ever inserted with `textContent`.
 * In-memory indexes (`_grants`, `_summaries`, `_grant_last`, `_hashes`) make
   `session(grant_id)` and log summaries cheap; `session()` re-verifies each
   record's hash and links.
@@ -538,7 +548,7 @@ Admin (Bearer session): `/api/notifications/ntfy` (+ `test`), `GET /api/state`,
 `{id}/permissions`, `{id}/revoke`, `DELETE {id}`), `/api/authorizations`
 (+ `{id}/extend|file-access|revoke`), `GET /api/grants/{id}`,
 `POST /api/grants/{id}/{approve|reject|pause|takeover|resume|revoke}`,
-`/api/logs?limit=&before=` (one page; + `{id}`, `DELETE {id}`, `{id}/export`),
+`/api/logs?limit=&before=` (one page; + `{id}`, `DELETE {id}`, `{id}/export`), `GET /api/report`,
 `GET|PUT /api/activity/settings`, `POST /api/activity/export` `{days, encrypted, passphrase, passkey}` (sets a
 one-minute, single-use cookie) then `GET /api/activity/export/download`, `GET|PUT /api/transfers/settings`,
 `GET /api/transfers?path=` (list), `GET|POST|DELETE /api/transfers/file?path=`

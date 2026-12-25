@@ -909,10 +909,19 @@
     const line=$('#review-progress');if(line)line.textContent=data.message;
   }
 
+  function logTabs(current){return `<nav class="modal-tabs" aria-label="Logs view"><button type="button" data-logs-view="sessions" ${current==='sessions'?'class="active" aria-current="page"':''}>Sessions</button><button type="button" data-logs-view="report" ${current==='report'?'class="active" aria-current="page"':''}>Report</button></nav>`;}
+  function bindLogTabs(){document.querySelectorAll('[data-logs-view]').forEach(button=>button.onclick=()=>{if(!button.classList.contains('active'))action(button.dataset.logsView==='report'?showReport:showLogs);});}
+  async function showReport(){
+    const first=await api('/api/report');
+    openModal(head('Agent session logs')+logTabs('report')+'<div id="logs-report"></div>',false,'tall report-modal');
+    bindLogTabs();
+    window.HilaitReport.show($('#logs-report'),first,{load:()=>api('/api/report'),open:grant=>action(()=>showLogDetail(grant))});
+  }
   async function showLogs(){
     const [first,job]=await Promise.all([api('/api/logs'),api('/api/review-all')]);
     reviewJob=job;let page=first,busy=false;
-    openModal(head('Agent session logs')+`<div id="review-job" data-pending="${page.pending??''}"></div>${state.activityProblems?.length?`<div class="review-status" role="alert"><strong>Part of the activity log is damaged or missing.</strong><ul>${state.activityProblems.map(item=>`<li>${escaped(item)}</li>`).join('')}</ul></div>`:''}<div id="logs-list"></div><div id="logs-more"></div>`, false, 'tall');
+    openModal(head('Agent session logs')+logTabs('sessions')+`<div id="review-job" data-pending="${page.pending??''}"></div>${state.activityProblems?.length?`<div class="review-status" role="alert"><strong>Part of the activity log is damaged or missing.</strong><ul>${state.activityProblems.map(item=>`<li>${escaped(item)}</li>`).join('')}</ul></div>`:''}<div id="logs-list"></div><div id="logs-more"></div>`, false, 'tall');
+    bindLogTabs();
     const list=$('#logs-list'),more=$('#logs-more');
     const add=log=>{
       if(logRow(log.grant))return;

@@ -253,6 +253,9 @@ def _missing(what: str) -> Any:
 ABOUT_SESSIONS = {"activity_reviewed", "review_access_revoked"}
 INDEX_VERSION = 3  # raise it when _summarize changes; summaries are then made again from a few records each
 
+STATS_VERSION = 1  # raise it when _tally changes: every record is then counted again in the background
+STATS = ("commands", "output", "reads", "looks", "changes", "copies", "sudo", "sudoFailed", "errors", "takeovers")
+
 
 class ActivityLoading(RuntimeError):
     """The activity log is still being read after a start (HTTP 503)."""
@@ -299,6 +302,7 @@ class Audit:
         self._begun: set[str] = set()  # sessions indexed from their first record, although older gaps remain
         self._after_tail: set[str] = set()
         self._stale = False  # summaries come from an earlier version
+        self._uncounted: list[list[int]] = []  # indexed records whose statistics are not counted yet: [first, last]
         self._saved = self._saved_unread = 0  # what the saved index covers
         self.problems = []
 
@@ -332,9 +336,10 @@ class Audit:
             self._saved_unread = self.unread
             self.sequence = last
             self.previous = (head.get("hash") if expected > newest else self._digest(newest) if newest else "") or ""
-            background = self.unread > self.INLINE or self._stale
+            background = self.unread + self.uncounted > self.INLINE or self._stale
             if not background:
                 self._read_gaps()
+                self._count_statistics()
             with self._held_lock:
                 held, self._held = self._held, []
                 self.ready = True
@@ -354,6 +359,11 @@ class Audit:
     def unread(self) -> int:
         """How many records are not indexed yet."""
         return sum(high - low + 1 for low, high, _ in self._gaps)
+
+    @property
+    def uncounted(self) -> int:
+        """How many indexed records the statistics do not cover yet."""
+        return sum(high - low + 1 for low, high in self._uncounted)
 
     @property
     def indexed(self) -> bool:
@@ -405,9 +415,35 @@ class Audit:
             if self._stale:
                 self._summarize_again()
             self.checkpoint(force=True)
+            if self._uncounted:
+                self._count_statistics(pause=True)
+                self.checkpoint(force=True)
         except Exception:
             LOG.exception("The activity log could not be indexed")
             self._problem("The log could not be read completely; see the server's own log. New activity is still recorded.")
+
+    def _count_statistics(self, *, pause: bool = False) -> None:
+        """Count records that were indexed before there were statistics (or by an older STATS_VERSION), newest first."""
+        done = 0
+        while self._uncounted:
+            with self.lock:
+                for _ in range(20):
+                    if not self._uncounted:
+                        break
+                    low, high = self._uncounted[-1]
+                    record, _, _ = self._check(high)
+                    if record and not record.get("deleted"):
+                        self._tally(record)
+                    if high > low:
+                        self._uncounted[-1] = [low, high - 1]
+                    else:
+                        self._uncounted.pop()
+                    done += 1
+            if pause:
+                time.sleep(0.004)
+                if done >= 20_000:
+                    self.checkpoint(force=True)  # a restart goes on from here
+                    done = 0
 
     def _summarize_again(self) -> None:
         """An index saved by an earlier version is right about which record belongs to which session, but its
@@ -431,6 +467,8 @@ class Audit:
                     record, _, _ = self._check(sequence)
                     if record:
                         self._summarize(fresh, record)
+                if "stats" in self._summaries[grant]:
+                    fresh[grant]["stats"] = self._summaries[grant]["stats"]
                 self._summaries[grant] = fresh[grant]
             time.sleep(0.001)
         self._stale = False
@@ -485,6 +523,7 @@ class Audit:
                 "version": 0 if self._stale else INDEX_VERSION, "sequence": self.sequence, "problems": self.problems,
                 "hashes": base64.b64encode(b"".join(bytes.fromhex(item or "00" * 32) for item in self._hashes)).decode(),
                 "gaps": self._gaps, "begun": sorted(self._begun),
+                "statsVersion": STATS_VERSION, "uncounted": self._uncounted,
                 "grants": self._grants, "summaries": self._summaries,
                 "global": [[moment.isoformat(), sequence] for moment, sequence in self._global]})
             self._saved, self._saved_unread = self.sequence, self.unread
@@ -510,6 +549,18 @@ class Audit:
             self._hashes, self._global, self._gaps, self._begun = hashes, other, gaps, set(saved.get("begun", []))
             self.problems, self._saved, self._saved_unread = saved["problems"], count, self.unread
             self._stale = saved.get("version") != INDEX_VERSION
+            if saved.get("statsVersion") == STATS_VERSION:
+                self._uncounted = [[int(low), int(high)] for low, high in saved["uncounted"]]
+            else:
+                for summary in self._summaries.values():
+                    summary.pop("stats", None)
+                start = 1  # everything but the gaps: those are counted when they are read
+                for low, high, _ in sorted(gaps, key=lambda gap: gap[0]):
+                    if low > start:
+                        self._uncounted.append([start, low - 1])
+                    start = high + 1
+                if start <= count:
+                    self._uncounted.append([start, count])
         except (InvalidToken, ValueError, KeyError, TypeError, AttributeError, OSError):
             self._reset_index()
 
@@ -634,6 +685,7 @@ class Audit:
             return
         self._grants.setdefault(grant, []).append(record["sequence"])
         self._summarize(self._summaries, record)
+        self._tally(record)
         if self._gaps and record["kind"] == "access_requested":
             self._begun.add(grant)
 
@@ -654,6 +706,62 @@ class Audit:
         else:
             summary["lastUtc"] = max(summary["lastUtc"] or "", record["utc"])
             summary["lastSequence"] = max(summary.get("lastSequence") or 0, record["sequence"])
+
+    def _tally(self, record: dict) -> None:
+        """Count one record for the reports. Each record exactly once, in any order; only numbers and times are kept."""
+        summary = self._summaries.get((record.get("context") or {}).get("grant"))
+        if summary is None:
+            return
+        stats = summary.setdefault("stats", {name: 0 for name in STATS} | {"start": None, "opened": None, "end": None})
+        kind, utc = record["kind"], record["utc"]
+        data = record["data"] if isinstance(record["data"], dict) else {}
+        if kind == "access_requested":
+            stats["start"] = utc
+        elif kind == "session_opened":
+            stats["opened"] = min(stats["opened"] or utc, utc)
+        elif kind == "terminal_input_sent":
+            sent = base64.b64decode(data.get("base64") or "")
+            stats["commands"] += sent.count(b"\r") + sent.count(b"\n") - sent.count(b"\r\n")
+        elif kind == "terminal_output":
+            stats["output"] += len(data.get("base64") or "") * 3 // 4
+        elif kind == "file_request":
+            action = data.get("action")
+            if not data.get("offset"):  # a long file arrives in several pieces
+                stats["reads" if action == "read" else "looks" if action in {"list", "stat"} else "changes"] += 1
+        elif kind == "copy_completed":
+            stats["copies"] += 1
+        elif kind == "sudo_requested":
+            stats["sudo"] += 1
+        elif kind == "sudo_output":
+            stats["sudoFailed"] += bool(data.get("exitCode"))
+        elif kind in {"file_error", "session_error"}:
+            stats["errors"] += 1
+        elif kind == "agent_idle_timeout":
+            stats["end"] = "idle"
+        elif kind == "access_state_changed":
+            state, reason = data.get("state"), data.get("reason") or ""
+            if reason == "Human took over terminal":
+                stats["takeovers"] += 1
+            end = {"Denied": "denied", "Expired": "expired", "Closed": "closed",
+                   "Revoked": "finished" if reason.startswith("Agent released") else "revoked"}.get(state)
+            if end and stats["end"] != "idle":
+                stats["end"] = end
+
+    def statistics(self) -> dict:
+        """Counts per session for the reports, without reading any record. Sessions not counted completely are left out."""
+        with self.lock:
+            pending = max((high for _, high in self._uncounted), default=0)
+            sessions = []
+            for grant, summary in self._summaries.items():
+                stats, last = summary.get("stats"), summary.get("lastUtc")
+                if not stats or not last:
+                    continue
+                if (self._gaps and grant not in self._begun) or (pending and min(self._grants[grant]) <= pending):
+                    continue
+                sessions.append({**stats, "grant": grant, "agent": summary.get("agent"), "connection": summary.get("connection"),
+                                 "start": stats["start"] or stats["opened"] or last, "last": last})
+            left = self.unread + self.uncounted
+            return {"sessions": sessions, "loading": {"read": self.sequence - left, "total": self.sequence} if left else None}
 
     @staticmethod
     def _last_activity(summary: dict) -> str:

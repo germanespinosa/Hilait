@@ -36,7 +36,7 @@ from .review import AUTO_BATCH, ENDPOINTS, Reviewer, ReviewProviderError
 from .keys import describe_private_key, generate_keypair
 from .setup_scripts import random_password, sha512_crypt, unix_script, windows_script
 from .sessions import HostKeyApprovalNeeded, SessionManager, SSHConnectionError
-from .storage import ActivityLoading, Audit, LockedError, Store, utc_now
+from .storage import STATS, ActivityLoading, Audit, LockedError, Store, utc_now
 from .passkeys import Passkeys
 from .remote_mcp import RemoteMCP
 from .security import SecurityMiddleware
@@ -47,6 +47,7 @@ from .updater import VERSION_PATTERN, version_key
 STATIC = Path(__file__).parent / "static"
 ENROLLMENT_WAIT_SECONDS = 20
 EXPORT_COOKIE = "hilait-export"
+REPORT_FIELDS = ("grant", "agent", "connection", "start", "opened", "last", "end", *STATS)
 REVIEW_RETRY_SECONDS = (15, 30, 60, 60, 120)
 LOG = logging.getLogger(__name__)
 
@@ -1180,6 +1181,24 @@ def create_app(root: Path | None = None) -> FastAPI:
                 "last": order(page[-1]) if page else before, "total": len(sessions),
                 "loading": {"read": audit.sequence - unread, "total": audit.sequence} if unread else None,
                 "pending": None if unread or before is not None else len(reviewer.pending())}
+
+    @app.get("/api/report", dependencies=[Depends(admin)])
+    async def activity_report():
+        """One row of counts per session. The page groups and draws them, in the viewer's own time zone."""
+        return await asyncio.to_thread(report_rows)
+
+    def report_rows() -> dict:
+        found, results = runtime.audit.statistics(), runtime.reviewer.results()
+        rows = []
+        for item in found["sessions"]:
+            review = results.get(item["grant"]) or {}
+            flags: dict[str, int] = {}
+            for finding in review.get("findings") or []:
+                flags[finding["label"]] = flags.get(finding["label"], 0) + 1
+            scores = [review.get(axis) for axis in ("safety", "purpose_alignment", "correctness")]
+            rows.append([*(item[name] for name in REPORT_FIELDS), *scores, flags])
+        return {"columns": [*REPORT_FIELDS, "safety", "purpose", "correctness", "flags"], "rows": rows,
+                "loading": found["loading"]}
 
     @app.get("/api/activity/settings", dependencies=[Depends(admin)])
     async def activity_settings():

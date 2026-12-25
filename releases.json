@@ -2,6 +2,14 @@
   "repo": "hilait-dev/Hilait",
   "releases": [
     {
+      "version": "1.0.12",
+      "date": "2026-12-25",
+      "commit": "",
+      "notes": [
+        "An open session log has a Back button that returns to where you were in the session list or the report."
+      ]
+    },
+    {
       "version": "1.0.11",
       "date": "2026-12-25",
       "commit": "88f9764df7c35f1e42cc4342c6b6d1254aeebbce",

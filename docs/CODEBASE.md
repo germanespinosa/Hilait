@@ -6,7 +6,7 @@ lives, and the invariants that changes must preserve. The user-facing
 behaviour is documented in [README.md](../README.md); credential handling is
 documented in [CREDENTIAL_SECURITY.md](CREDENTIAL_SECURITY.md).
 
-*Last reviewed for package version **1.0.11** (passkey-only sign-in, vault, backups),
+*Last reviewed for package version **1.0.12** (passkey-only sign-in, vault, backups),
 2026-12-24.* Update this file
 whenever a change alters the architecture, an API, a stored file, or an
 invariant listed below.
@@ -602,6 +602,8 @@ model.
 
 ## 12. Front end
 
+* **Back from a session log:** `rememberLogs()` notes the list or report behind it with its scroll position and number of rows;
+  `backToLogs()` opens that place again.
 * **Design tokens** live in `theme.css`: `--font-sans` (bundled Inter,
   `Hilait Sans`) and `--font-mono` (bundled JetBrains Mono), type scale
   `--text-*`, radii `--radius-*`, control heights `--control`/`--control-sm`

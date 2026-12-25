@@ -115,6 +115,8 @@ body.modal-open { overflow: hidden; }
 .modal p { color: var(--muted); }
 .modal-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 15px; margin-bottom: 16px; }
 .modal-header p { margin: 4px 0 0; font-size: 13px; }
+#log-back { flex: none; min-height: 34px; padding: 5px 12px; font-size: 13px; }
+#log-back + div { flex: 1; min-width: 0; }
 .modal-tabs { display: flex; gap: 6px; margin: 0 0 18px; padding-bottom: 8px; border-bottom: 1px solid var(--line); overflow-x: auto; white-space: nowrap; }
 .modal-tabs button { flex: none; min-height: 34px; padding: 6px 12px; background: transparent; border-color: transparent; }
 .modal-tabs button:hover { background: var(--button); }

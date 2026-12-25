@@ -911,14 +911,22 @@
 
   function logTabs(current){return `<nav class="modal-tabs" aria-label="Logs view"><button type="button" data-logs-view="sessions" ${current==='sessions'?'class="active" aria-current="page"':''}>Sessions</button><button type="button" data-logs-view="report" ${current==='report'?'class="active" aria-current="page"':''}>Report</button></nav>`;}
   function bindLogTabs(){document.querySelectorAll('[data-logs-view]').forEach(button=>button.onclick=()=>{if(!button.classList.contains('active'))action(button.dataset.logsView==='report'?showReport:showLogs);});}
-  async function showReport(){
+  // Where a session was opened from, so its Back button returns to the same place.
+  let logsPlace={view:'sessions'};
+  function rememberLogs(grant){
+    const view=$('#logs-report')?'report':$('#logs-list')?'sessions':null;
+    if(view)logsPlace={view,grant,scroll:$('#modal').scrollTop,shown:$('#logs-list')?.children.length||0};
+  }
+  function backToLogs(){const place=logsPlace;return place.view==='report'?showReport(place):showLogs(place);}
+  async function showReport(place){
     const first=await api('/api/report');
     openModal(head('Agent session logs')+logTabs('report')+'<div id="logs-report"></div>',false,'tall report-modal');
     bindLogTabs();
     window.HilaitReport.show($('#logs-report'),first,{load:()=>api('/api/report'),open:grant=>action(()=>showLogDetail(grant))});
+    if(place?.scroll)$('#modal').scrollTop=place.scroll;
   }
-  async function showLogs(){
-    const [first,job]=await Promise.all([api('/api/logs'),api('/api/review-all')]);
+  async function showLogs(place){
+    const [first,job]=await Promise.all([api('/api/logs?limit='+Math.min(100,Math.max(25,place?.shown||0))),api('/api/review-all')]);
     reviewJob=job;let page=first,busy=false;
     openModal(head('Agent session logs')+logTabs('sessions')+`<div id="review-job" data-pending="${page.pending??''}"></div>${state.activityProblems?.length?`<div class="review-status" role="alert"><strong>Part of the activity log is damaged or missing.</strong><ul>${state.activityProblems.map(item=>`<li>${escaped(item)}</li>`).join('')}</ul></div>`:''}<div id="logs-list"></div><div id="logs-more"></div>`, false, 'tall');
     bindLogTabs();
@@ -956,6 +964,11 @@
       setTimeout(follow,3000);
     };
     show();paintReviewJob();
+    if(place?.shown){
+      while(page.next&&list.isConnected&&list.children.length<place.shown)await load(page.next);
+      if(!list.isConnected)return;
+      $('#modal').scrollTop=place.scroll;logRow(place.grant)?.focus({preventScroll:true});
+    }
     if(page.loading)setTimeout(follow,3000);
   }
   function logTime(value){const date=new Date(value);return Number.isNaN(date.getTime())?String(value||'Unknown time'):date.toLocaleString();}
@@ -1087,9 +1100,12 @@
       <div class="detail-section"><h3>Authorization</h3><dl class="detail-grid">${line('Last recorded state',lastState?.data?.state||(closed?'Closed':'Pending'))}${line('Session closed',closed?logTime(closed.utc):null)}${line('Close reason',closed?.data?.reason)}</dl>${timeline?`<ol class="detail-timeline">${timeline}</ol>`:'<p>No authorization decision was recorded.</p>'}</div>`;
   }
   async function showLogDetail(grantId, tab='activity'){
+    rememberLogs(grantId);
     const detail=await api(`/api/logs/${grantId}`);
-    openModal(head('Agent session')+
+    const back=logsPlace.view==='report'?'Report':'Sessions';
+    openModal(head('Agent session').replace('<div class="modal-header">',`<div class="modal-header"><button type="button" id="log-back" aria-label="Back to ${back.toLowerCase()}">← ${back}</button>`)+
       `<nav class="modal-tabs" aria-label="Session sections"><button type="button" data-tab="activity">Activity</button>${detail.review?'<button type="button" data-tab="review">Review</button>':''}<button type="button" data-tab="details">Details</button></nav><div id="log-detail"></div>`, false, 'tall');
+    $('#log-back').onclick=()=>action(backToLogs);
     const paint=which=>{
       const box=$('#log-detail');
       $('#modal .modal-tabs').querySelectorAll('button').forEach(button=>button.classList.toggle('active',button.dataset.tab===which));
@@ -1122,7 +1138,7 @@
   }
   async function reviewSession(id){
     if(logRow(id)){markReviewing(id,'Reading the session…');try{const review=await api(`/api/review/${id}`,'POST',{}),box=$('#review-job');reviewFinished({grant:id,review});if(box&&!reviewJob?.running){box.dataset.pending=Math.max(0,box.dataset.pending-1);paintReviewJob();}status('Review complete');}catch(error){reviewFinished({grant:id,error:error.message});status('Review failed');}return;}
-    closeModal();status('Reviewing session…');try{await api(`/api/review/${id}`,'POST',{});await showLogDetail(id,'review');status('Review complete');}catch(error){status('Review failed: '+error.message);toast(error.message,true);}}
+    rememberLogs(id);closeModal();status('Reviewing session…');try{await api(`/api/review/${id}`,'POST',{});await showLogDetail(id,'review');status('Review complete');}catch(error){status('Review failed: '+error.message);toast(error.message,true);}}
   async function exportLog(id){const response=await fetch(`/api/logs/${id}/export`,{headers:{Authorization:'Bearer '+token}});if(!response.ok){toast('Export failed',true);return;}const blob=await response.blob();const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=`hilait-${id}.json`;a.click();setTimeout(()=>URL.revokeObjectURL(url),5000);}
   function deleteLog(id){confirmDialog('Delete session log','Its recorded evidence and review will be permanently removed.','Delete log',()=>api(`/api/logs/${id}`,'DELETE'),showLogs);}
 

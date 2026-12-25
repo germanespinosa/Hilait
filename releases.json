@@ -2,6 +2,14 @@
   "repo": "hilait-dev/Hilait",
   "releases": [
     {
+      "version": "1.0.14",
+      "date": "2026-12-25",
+      "commit": "",
+      "notes": [
+        "Activity reviews run in a process of their own. If one crashes or runs out of memory, only that review fails: Hilait stays unlocked, terminals stay open, and \"Review all pending\" goes on with the next session."
+      ]
+    },
+    {
       "version": "1.0.13",
       "date": "2026-12-25",
       "commit": "feb28c407399f83dea666a275b28692146b6f8c6",

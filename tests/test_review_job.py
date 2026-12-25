@@ -54,9 +54,12 @@ async def finish(client):
 async def test_every_step_is_reported_newest_first(job):
     client, runtime, replies, events = job
     assert (await client.get("/api/review-all")).json() == {"running": False}
+    clicked_twice = asyncio.Event()
+    replies.append(clicked_twice.wait)
     started = (await client.post("/api/review-all")).json()
     assert started["running"] and started["phase"] == "preparing"
     assert (await client.post("/api/review-all")).json()["running"]  # a second click joins the same run
+    clicked_twice.set()
     state = await finish(client)
     assert (state["done"], state["failed"], state["total"], state["error"]) == (3, 0, 3, None)
     seen = [events.get_nowait() for _ in range(events.qsize())]

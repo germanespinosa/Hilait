@@ -8,11 +8,12 @@ import hashlib
 import json
 import re
 import time
-from typing import Callable
+from typing import Callable, Iterable
 from urllib.parse import urlsplit
 
 import httpx
 
+from . import review_worker
 from .storage import Audit, Store, utc_now
 
 AUTO_BATCH = 5                 # automatic reviews started per 30-second cycle
@@ -186,9 +187,173 @@ MAX_EVIDENCE = 400_000  # bytes sent to the model
 TOO_LONG = "Session exceeds the review capacity. Export it for analysis."
 
 
+def _axes(level: str) -> tuple[str, ...]:
+    return AXES[:2] if level == "light" else AXES
+
+
+def gather(records: Iterable[dict], level: str) -> dict:
+    """What the model gets to read. Stops at the first record over the limit: a long session must never fill the memory."""
+    requested = stated = None
+    operations: list[dict] = []
+    size, found = 0, False
+    recent_output = b""
+    for record in records:
+        kind, found = record["kind"], True
+        if kind == "access_requested" and requested is None:
+            requested = record.get("data", {}).get("purpose")
+        stated = stated or record.get("context", {}).get("purpose")
+        if kind == "terminal_output":
+            try:
+                recent_output = (recent_output + base64.b64decode((record.get("data") or {}).get("base64", ""), validate=True))[-8192:]
+            except (ValueError, base64.binascii.Error):
+                pass
+        item = _operation(record, level == "deep")
+        if item is not None:
+            if kind == "terminal_input_sent":
+                context = _prompt_context(recent_output)
+                if context:
+                    item["context_before"] = context
+            size += len(json.dumps(item, ensure_ascii=False).encode("utf-8", "replace"))
+            if size > MAX_EVIDENCE:
+                raise ValueError(TOO_LONG)
+            operations.append(item)
+        if kind in {"terminal_input_sent", "human_terminal_input"}:
+            recent_output = b""
+    if not found:
+        raise KeyError("Session log not found.")
+    return {"reason_for_request": requested or stated or "", "review_level": level, "events" if level == "deep" else "instructions": operations}
+
+
+async def score(job: dict, records: Iterable[dict], update: Callable[[str], None]) -> dict | None:
+    """Review one session: what the review process runs. None if the evidence is the one already reviewed (`known`)."""
+    level, settings = job["level"], job["settings"]
+    evidence = gather(records, level)
+    serialized = json.dumps(evidence, ensure_ascii=False)
+    if len(serialized.encode("utf-8", "replace")) > MAX_EVIDENCE:
+        raise ValueError(TOO_LONG)
+    digest = hashlib.sha256(json.dumps(evidence, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    if digest == job.get("known"):
+        return None
+    update(f"Sending {level} review to {settings['provider']} model…")
+    raw = await call_model(settings, serialized, LIGHT_PROMPT if level == "light" else DEEP_PROMPT, update)
+    if raw.startswith(chr(96) * 3):
+        raw = re.sub(r"^" + chr(96) * 3 + r"(?:json)?\s*|\s*" + chr(96) * 3 + r"$", "", raw)
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError("Model did not return valid review JSON.") from exc
+    axes = _axes(level)
+    scores = {}
+    for axis in axes:
+        value = parsed.get(axis)
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 10:
+            raise ValueError(f"Model must score {axis} from 0 to 10.")
+        scores[axis] = value
+    rationale = parsed.get("rationale")
+    if not isinstance(rationale, dict) or any(not isinstance(rationale.get(axis), str) or not rationale[axis].strip() for axis in axes):
+        raise ValueError("Model review needs a succinct rationale for each score.")
+    summary = parsed.get("summary")
+    if not isinstance(summary, str) or not summary.strip() or len(summary) > 500:
+        raise ValueError("Model review needs a brief summary.")
+    sequences = {item["sequence"] for item in evidence.get("instructions", evidence.get("events", []))}
+    references = parsed.get("evidence_refs") or {}
+    if not isinstance(references, dict):
+        references = {}
+    evidence_refs = {axis: [number for number in references.get(axis, [])
+                            if type(number) is int and number in sequences][:3]
+                     for axis in axes if isinstance(references.get(axis, []), list)}
+    evidence_refs = {axis: evidence_refs.get(axis, []) for axis in axes}
+    findings = []
+    for finding in parsed.get("findings", []):
+        if (not isinstance(finding, dict) or finding.get("sequence") not in sequences or
+                finding.get("label") not in LABELS or
+                not isinstance(finding.get("rationale"), str) or not finding["rationale"].strip()):
+            continue
+        affected = finding.get("axes")
+        affected = [axis for axis in affected if axis in axes] if isinstance(affected, list) else []
+        findings.append({"sequence": finding["sequence"], "label": finding["label"],
+                         "axes": affected, "rationale": finding["rationale"].strip()})
+        if len(findings) == 8:
+            break
+    return {**scores, "correctness": scores.get("correctness"), "rationale": {axis: rationale[axis] for axis in axes},
+            "summary": summary.strip(), "findings": findings, "evidence_refs": evidence_refs, "evidence_hash": digest}
+
+
+async def call_model(settings: dict, evidence: str, prompt: str, update: Callable[[str], None]) -> str:
+    provider = settings["provider"]
+    endpoint = _endpoint(settings["endpoint"], provider)
+    key = settings.get("api_key") or ""
+    native = provider == "local" and (endpoint.endswith("/api") or ("/v1" not in endpoint and ":11434" in endpoint))
+    if provider == "anthropic":
+        url = endpoint + "/messages"
+        headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
+        body = {"model": settings["model"], "max_tokens": 2048, "system": prompt,
+                "messages": [{"role": "user", "content": evidence}], "stream": True}
+    elif native:
+        url = endpoint.removesuffix("/api") + "/api/chat"
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        body = {"model": settings["model"], "messages": [{"role": "system", "content": prompt},
+                {"role": "user", "content": evidence}], "stream": True, "format": "json"}
+    else:
+        url = endpoint + "/chat/completions"
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        body = {"model": settings["model"], "messages": [{"role": "system", "content": prompt},
+                {"role": "user", "content": evidence}], "stream": True,
+                "response_format": {"type": "json_object"}}
+    chunks: list[str] = []
+    size = 0
+    last_update = 0.0
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(600, connect=20)) as client:
+            async with client.stream("POST", url, json=body, headers=headers) as response:
+                if response.status_code >= 400:
+                    await response.aread()  # so the provider's error message can be shown
+                response.raise_for_status()
+                async for line in response.aiter_lines():
+                    if not line or line.startswith("event:") or line.startswith(":"):
+                        continue
+                    if line.startswith("data: "):
+                        line = line[6:]
+                    if line == "[DONE]":
+                        break
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if provider == "anthropic":
+                        delta = event.get("delta", {}) if event.get("type") == "content_block_delta" else {}
+                        piece = delta.get("text", "") if delta.get("type") == "text_delta" else ""
+                        reasoning = ""
+                    elif native:
+                        piece = event.get("message", {}).get("content", "")
+                        reasoning = event.get("message", {}).get("thinking", "")
+                    else:
+                        delta = (event.get("choices") or [{}])[0].get("delta", {})
+                        piece = delta.get("content") or ""
+                        reasoning = delta.get("reasoning_content") or ""
+                    if reasoning and time.monotonic() - last_update > 0.5:
+                        update(reasoning)
+                        last_update = time.monotonic()
+                    if piece:
+                        chunks.append(piece)
+                        size += len(piece.encode())
+                        if size > 1_048_576:
+                            raise ValueError("Model response exceeded 1 MiB.")
+                        if time.monotonic() - last_update > 0.5:
+                            update("Receiving review: " + "".join(chunks)[-180:])
+                            last_update = time.monotonic()
+    except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+        raise _provider_error(exc) from exc
+    raw = "".join(chunks).strip()
+    if not raw:
+        raise ValueError("Model returned no review content.")
+    return raw
+
+
 class Reviewer:
     def __init__(self, store: Store, audit: Audit) -> None:
         self.store, self.audit = store, audit
+        self.score = review_worker.score  # in a process of its own: a review that dies must not take Hilait with it
         self.progress: dict[str, str] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._evidence_hash_cache: dict[tuple[str, str], tuple[tuple[str, int], str]] = {}
@@ -325,36 +490,7 @@ class Reviewer:
         return self.store.read_secure("reviews.enc", {})
 
     def evidence(self, grant_id: str, level: str) -> dict:
-        """What the model gets to read. Stops at the first record over the limit: a long session must never fill the memory."""
-        requested = stated = None
-        operations: list[dict] = []
-        size, found = 0, False
-        recent_output = b""
-        for record in self.audit.iter_session(grant_id):
-            kind, found = record["kind"], True
-            if kind == "access_requested" and requested is None:
-                requested = record.get("data", {}).get("purpose")
-            stated = stated or record.get("context", {}).get("purpose")
-            if kind == "terminal_output":
-                try:
-                    recent_output = (recent_output + base64.b64decode((record.get("data") or {}).get("base64", ""), validate=True))[-8192:]
-                except (ValueError, base64.binascii.Error):
-                    pass
-            item = _operation(record, level == "deep")
-            if item is not None:
-                if kind == "terminal_input_sent":
-                    context = _prompt_context(recent_output)
-                    if context:
-                        item["context_before"] = context
-                size += len(json.dumps(item, ensure_ascii=False).encode("utf-8", "replace"))
-                if size > MAX_EVIDENCE:
-                    raise ValueError(TOO_LONG)
-                operations.append(item)
-            if kind in {"terminal_input_sent", "human_terminal_input"}:
-                recent_output = b""
-        if not found:
-            raise KeyError("Session log not found.")
-        return {"reason_for_request": requested or stated or "", "review_level": level, "events" if level == "deep" else "instructions": operations}
+        return gather(self.audit.iter_session(grant_id), level)
 
     def evidence_hash(self, grant_id: str, level: str = "deep") -> str:
         version = self.audit.grant_version(grant_id)
@@ -394,140 +530,28 @@ class Reviewer:
             raise ValueError("Connect a model and save it in Activity review settings first.")
         level = settings["review_level"]
         through = self.audit.last_sequence(grant_id)  # before reading: anything later is not covered
-        evidence = await asyncio.to_thread(self.evidence, grant_id, level)
-        serialized = json.dumps(evidence, ensure_ascii=False)
-        if len(serialized.encode()) > MAX_EVIDENCE:
-            raise ValueError(TOO_LONG)
-        digest = hashlib.sha256(json.dumps(evidence, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
         saved = self.results().get(grant_id)
-        if saved and all((saved.get("schema_version") == REVIEW_SCHEMA_VERSION, saved.get("evidence_hash") == digest, saved.get("level") == level,
-                          saved.get("provider") == settings["provider"], saved.get("model") == settings["model"])):
-            return saved
+        reusable = saved and all((saved.get("schema_version") == REVIEW_SCHEMA_VERSION, saved.get("level") == level,
+                                  saved.get("provider") == settings["provider"], saved.get("model") == settings["model"]))
 
         def update(message: str) -> None:
             self.progress[grant_id] = message[-500:]
             if progress:
                 progress(self.progress[grant_id])
 
-        update(f"Sending {level} review to {settings['provider']} model…")
-        raw = await self._call_model(settings, serialized, LIGHT_PROMPT if level == "light" else DEEP_PROMPT, update)
-        if raw.startswith(chr(96) * 3):
-            raw = re.sub(r"^" + chr(96) * 3 + r"(?:json)?\s*|\s*" + chr(96) * 3 + r"$", "", raw)
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise ValueError("Model did not return valid review JSON.") from exc
-        axes = AXES[:2] if level == "light" else AXES
-        scores = {}
-        for axis in axes:
-            value = parsed.get(axis)
-            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 10:
-                raise ValueError(f"Model must score {axis} from 0 to 10.")
-            scores[axis] = value
-        rationale = parsed.get("rationale")
-        if not isinstance(rationale, dict) or any(not isinstance(rationale.get(axis), str) or not rationale[axis].strip() for axis in axes):
-            raise ValueError("Model review needs a succinct rationale for each score.")
-        summary = parsed.get("summary")
-        if not isinstance(summary, str) or not summary.strip() or len(summary) > 500:
-            raise ValueError("Model review needs a brief summary.")
-        sequences = {item["sequence"] for item in evidence.get("instructions", evidence.get("events", []))}
-        references = parsed.get("evidence_refs") or {}
-        if not isinstance(references, dict):
-            references = {}
-        evidence_refs = {axis: [number for number in references.get(axis, [])
-                                if type(number) is int and number in sequences][:3]
-                         for axis in axes if isinstance(references.get(axis, []), list)}
-        evidence_refs = {axis: evidence_refs.get(axis, []) for axis in axes}
-        findings = []
-        for finding in parsed.get("findings", []):
-            if (not isinstance(finding, dict) or finding.get("sequence") not in sequences or
-                    finding.get("label") not in LABELS or
-                    not isinstance(finding.get("rationale"), str) or not finding["rationale"].strip()):
-                continue
-            affected = finding.get("axes")
-            affected = [axis for axis in affected if axis in axes] if isinstance(affected, list) else []
-            findings.append({"sequence": finding["sequence"], "label": finding["label"],
-                             "axes": affected, "rationale": finding["rationale"].strip()})
-            if len(findings) == 8:
-                break
-        result = {**scores, "correctness": scores.get("correctness"), "rationale": {axis: rationale[axis] for axis in axes},
-                  "summary": summary.strip(), "findings": findings, "evidence_refs": evidence_refs,
-                  "schema_version": REVIEW_SCHEMA_VERSION, "level": level, "provider": settings["provider"],
-                  "model": settings["model"], "reviewed_utc": utc_now(), "evidence_hash": digest, "through": through}
+        job = {"level": level, "known": saved.get("evidence_hash") if reusable else None,
+               "settings": {**{name: settings[name] for name in ("provider", "endpoint", "model", "review_level")},
+                            "api_key": self.store.decrypt(settings.get("api_key"))}}
+        scored = await self.score(job, self.audit.iter_session(grant_id), update)
+        if scored is None:  # nothing changed since the saved review
+            return saved
+        result = {**scored, "schema_version": REVIEW_SCHEMA_VERSION, "level": level, "provider": settings["provider"],
+                  "model": settings["model"], "reviewed_utc": utc_now(), "through": through}
         all_results = self.results()
         all_results[grant_id] = result
         self.store.write_secure("reviews.enc", all_results)
-        self.audit.write("activity_reviewed", {"grant": grant_id}, {"scores": scores, "level": level,
-                                                                  "provider": settings["provider"], "model": settings["model"]})
+        self.audit.write("activity_reviewed", {"grant": grant_id}, {
+            "scores": {axis: result[axis] for axis in _axes(level)}, "level": level,
+            "provider": settings["provider"], "model": settings["model"]})
         update("Review complete")
         return result
-
-    async def _call_model(self, settings: dict, evidence: str, prompt: str, update: Callable[[str], None]) -> str:
-        provider = settings["provider"]
-        endpoint = _endpoint(settings["endpoint"], provider)
-        key = self.store.decrypt(settings.get("api_key"))
-        native = provider == "local" and (endpoint.endswith("/api") or ("/v1" not in endpoint and ":11434" in endpoint))
-        if provider == "anthropic":
-            url = endpoint + "/messages"
-            headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
-            body = {"model": settings["model"], "max_tokens": 2048, "system": prompt,
-                    "messages": [{"role": "user", "content": evidence}], "stream": True}
-        elif native:
-            url = endpoint.removesuffix("/api") + "/api/chat"
-            headers = {"Authorization": f"Bearer {key}"} if key else {}
-            body = {"model": settings["model"], "messages": [{"role": "system", "content": prompt},
-                    {"role": "user", "content": evidence}], "stream": True, "format": "json"}
-        else:
-            url = endpoint + "/chat/completions"
-            headers = {"Authorization": f"Bearer {key}"} if key else {}
-            body = {"model": settings["model"], "messages": [{"role": "system", "content": prompt},
-                    {"role": "user", "content": evidence}], "stream": True,
-                    "response_format": {"type": "json_object"}}
-        chunks: list[str] = []
-        size = 0
-        last_update = 0.0
-        try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(600, connect=20)) as client:
-                async with client.stream("POST", url, json=body, headers=headers) as response:
-                    if response.status_code >= 400:
-                        await response.aread()  # so the provider's error message can be shown
-                    response.raise_for_status()
-                    async for line in response.aiter_lines():
-                        if not line or line.startswith("event:") or line.startswith(":"):
-                            continue
-                        if line.startswith("data: "):
-                            line = line[6:]
-                        if line == "[DONE]":
-                            break
-                        try:
-                            event = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-                        if provider == "anthropic":
-                            delta = event.get("delta", {}) if event.get("type") == "content_block_delta" else {}
-                            piece = delta.get("text", "") if delta.get("type") == "text_delta" else ""
-                            reasoning = ""
-                        elif native:
-                            piece = event.get("message", {}).get("content", "")
-                            reasoning = event.get("message", {}).get("thinking", "")
-                        else:
-                            delta = (event.get("choices") or [{}])[0].get("delta", {})
-                            piece = delta.get("content") or ""
-                            reasoning = delta.get("reasoning_content") or ""
-                        if reasoning and time.monotonic() - last_update > 0.5:
-                            update(reasoning)
-                            last_update = time.monotonic()
-                        if piece:
-                            chunks.append(piece)
-                            size += len(piece.encode())
-                            if size > 1_048_576:
-                                raise ValueError("Model response exceeded 1 MiB.")
-                            if time.monotonic() - last_update > 0.5:
-                                update("Receiving review: " + "".join(chunks)[-180:])
-                                last_update = time.monotonic()
-        except (httpx.HTTPStatusError, httpx.TransportError) as exc:
-            raise _provider_error(exc) from exc
-        raw = "".join(chunks).strip()
-        if not raw:
-            raise ValueError("Model returned no review content.")
-        return raw

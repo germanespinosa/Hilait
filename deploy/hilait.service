@@ -14,6 +14,8 @@ StateDirectory=hilait hilait-transfers
 StateDirectoryMode=0700
 ExecStart=/opt/hilait-venv/bin/hilait serve --lan --port 8765
 Restart=on-failure
+# A review process that runs out of memory must not stop Hilait.
+OOMPolicy=continue
 RestartSec=3
 TimeoutStopSec=45
 UMask=0077

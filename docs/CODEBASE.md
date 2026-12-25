@@ -6,7 +6,7 @@ lives, and the invariants that changes must preserve. The user-facing
 behaviour is documented in [README.md](../README.md); credential handling is
 documented in [CREDENTIAL_SECURITY.md](CREDENTIAL_SECURITY.md).
 
-*Last reviewed for package version **1.0.13** (passkey-only sign-in, vault, backups),
+*Last reviewed for package version **1.0.14** (passkey-only sign-in, vault, backups),
 2026-12-24.* Update this file
 whenever a change alters the architecture, an API, a stored file, or an
 invariant listed below.
@@ -72,6 +72,7 @@ src/hilait/
   updates.py       Settings → Updates: release list (releases.json on GitHub), guarded update requests, `hilait updater install`
   updater.py       Standalone stdlib root updater (copied to /usr/local/lib/hilait-updater): installs a release commit, adds the transfer-folder ReadWritePaths drop-in, refreshes itself from a newer shipped copy (UPDATER_VERSION), restarts, health-checks, rolls back
   review.py        LLM activity review: evidence building, prompts, provider streaming, result validation
+  review_worker.py Runs review.score() in a process of its own, one per session; both ends of the pipe
   ntfy.py          ntfy push for pending approvals and low review scores
   push.py          Browser Web Push: VAPID key, device subscriptions (push service allowlist), RFC 8291 encryption, event notifications
   tls.py           Persistent self-signed certificate for `--lan` HTTPS
@@ -503,6 +504,12 @@ depending on `sudo_policy` (`runtime.sudo_consents`, in memory).
   short preceding prompt/menu excerpt from `_prompt_context`), scores
   `safety` and `purpose_alignment`. **Deep** adds outputs and file results
   and scores `correctness`.
+* **Each review runs in its own process** (`review_worker.py`), so a crash there is one failed review and never locks Hilait.
+  `Reviewer._review()` stays in Hilait: settings, reading the log, saving the result. `Reviewer.score` starts the process, sends
+  the job and the records through its stdin one at a time, and gets progress and scores back; the process runs `review.score()`.
+  It receives one session's text and that provider's API key, never a data key or a file. It has a memory limit and is the
+  first to go when the server runs out (Linux), and ends when Hilait does. In tests, `conftest.py` runs `score()` in the test
+  process so that models can be replaced; mark a test `review_process` for the real one.
 * A session can be larger than the server's memory. `evidence()` reads it with `Audit.iter_session()` and stops at
   `MAX_EVIDENCE`; never collect a whole session before checking its size.
 * Results are strictly validated (integers 0–10, rationales, summary ≤500,

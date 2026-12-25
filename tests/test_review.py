@@ -15,6 +15,11 @@ from hilait.storage import Audit
 from soft_authenticator import open_store
 
 
+def with_key(reviewer):
+    settings = reviewer.settings()
+    return {**settings, "api_key": reviewer.store.decrypt(settings["api_key"])}
+
+
 def recorded_session(tmp_path):
     store = open_store(tmp_path)
     audit = Audit(store)
@@ -127,7 +132,7 @@ async def test_light_excludes_outputs_and_deep_scores_correctness(tmp_path, monk
                            "findings": [{"sequence": 2, "label": "unnecessary", "axes": ["purpose_alignment"],
                                          "rationale": "Example finding."}]})
 
-    monkeypatch.setattr(reviewer, "_call_model", fake_model)
+    monkeypatch.setattr(review_module, "call_model", fake_model)
     light = await reviewer.review("grant-1")
     assert light["correctness"] is None
     assert light["level"] == "light"
@@ -331,7 +336,7 @@ async def test_provider_request_protocols(tmp_path, monkeypatch, provider, endpo
     real_client = httpx.AsyncClient
     monkeypatch.setattr(review_module.httpx, "AsyncClient",
                         lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs))
-    answer = await reviewer._call_model(reviewer.settings(), "{}", "Review this.", lambda _: None)
+    answer = await review_module.call_model(with_key(reviewer), "{}", "Review this.", lambda _: None)
     assert answer == "ANSWER"
     assert len(captured) == 1
 
@@ -410,7 +415,7 @@ async def test_review_endpoint_notifies_once_for_new_low_score(tmp_path, monkeyp
     async def capture(config, payload):
         sent.append(payload)
 
-    monkeypatch.setattr(runtime.reviewer, "_call_model", fake_model)
+    monkeypatch.setattr(review_module, "call_model", fake_model)
     monkeypatch.setattr(runtime.ntfy, "_post", capture)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
         for _ in range(2):
@@ -460,7 +465,7 @@ async def test_gemini_openai_endpoint_lists_models_and_reviews(tmp_path, monkeyp
     _mock(monkeypatch, handler)
     assert await reviewer.models(GEMINI, "gemini-key", "openai") == ["models/gemini-flash"]
     reviewer.save_settings({"provider": "openai", "endpoint": GEMINI, "model": "models/gemini-flash", "api_key": "gemini-key"})
-    assert await reviewer._call_model(reviewer.settings(), "{}", "Review this.", lambda _: None) == "OK"
+    assert await review_module.call_model(with_key(reviewer), "{}", "Review this.", lambda _: None) == "OK"
 
 
 @pytest.mark.asyncio
@@ -474,7 +479,7 @@ async def test_provider_errors_show_the_providers_message_instead_of_crashing(tm
     assert "HTTP 400" in str(listing.value) and "API key not valid" in str(listing.value) and listing.value.fatal
     reviewer.save_settings({"provider": "openai", "endpoint": GEMINI, "model": "gemini-flash", "api_key": "bad-key"})
     with pytest.raises(review_module.ReviewProviderError) as call:  # streamed request: body must be read first
-        await reviewer._call_model(reviewer.settings(), "{}", "Review this.", lambda _: None)
+        await review_module.call_model(with_key(reviewer), "{}", "Review this.", lambda _: None)
     assert "API key not valid" in str(call.value)
 
     _mock(monkeypatch, lambda request: httpx.Response(200, text="<html>not an API</html>"))

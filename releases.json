@@ -4,7 +4,7 @@
     {
       "version": "1.0.12",
       "date": "2026-12-25",
-      "commit": "",
+      "commit": "4a407873fcfeff9bb5473fc6c64bf741f4fb0d2c",
       "notes": [
         "An open session log has a Back button that returns to where you were in the session list or the report."
       ]

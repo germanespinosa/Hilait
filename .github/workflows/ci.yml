@@ -23,3 +23,68 @@ jobs:
         run: python -m pytest -q
       - name: Build wheel
         run: python -m pip wheel --no-deps . -w dist
+
+  installer:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    env:
+      HILAIT_BASE: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Only when started (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: |
+          ./install.sh --yes --no-service --no-start --port 8790 --source "$PWD"
+          ~/.local/bin/hilait --help
+          grep -q 'serve --open --port 8790' ~/.local/bin/hilait
+          ./install.sh --yes --uninstall
+          test ! -e ~/.local/bin/hilait
+      - name: Always (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: |
+          ./install.sh --yes --service --source "$PWD" | tee log
+          grep -q 'http://localhost:8765/#setup=' log
+          curl -fsS http://localhost:8765/health
+          ./install.sh --yes --uninstall
+          ! curl -fsS http://localhost:8765/health
+      - name: Newest release through the one-line command (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL --retry 5 "$HILAIT_BASE/install.sh" | sh -s -- --yes --no-service --no-start
+          ~/.local/bin/hilait --help
+      - name: Only when started (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          .\install.ps1 --yes --no-service --no-start --port 8790 --source $PWD.Path
+          if ($LASTEXITCODE) { exit 1 }
+          & "$env:LOCALAPPDATA\Programs\Hilait\bin\hilait.cmd" --help
+          if ($LASTEXITCODE) { exit 1 }
+          if ([Environment]::GetEnvironmentVariable('Path', 'User') -notlike '*Programs\Hilait\bin*') { throw 'not in PATH' }
+          .\install.ps1 --yes --uninstall
+          if (Test-Path "$env:LOCALAPPDATA\Programs\Hilait") { throw 'still there' }
+      - name: Always (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          .\install.ps1 --yes --service --source $PWD.Path
+          if ($LASTEXITCODE) { exit 1 }
+          Invoke-RestMethod http://localhost:8765/health
+          Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name Hilait
+          .\install.ps1 --yes --uninstall
+          if ($LASTEXITCODE) { exit 1 }
+          try { Invoke-RestMethod http://localhost:8765/health; $up = $true } catch { $up = $false }
+          if ($up) { throw 'still running' }
+      - name: One-line command (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          irm "$env:HILAIT_BASE/install.ps1" | iex | Tee-Object -Variable output
+          if ("$output" -notmatch 'When should Hilait run') { throw 'the questions did not start' }
+          exit 0

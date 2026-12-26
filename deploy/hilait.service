@@ -1,3 +1,4 @@
+# install.sh fills in the port, and adds --lan only for a reverse proxy on another computer.
 [Unit]
 Description=Hilait SSH workspace
 Wants=network-online.target
@@ -12,7 +13,7 @@ Environment=HILAIT_DATA_DIR=/var/lib/hilait
 Environment=HILAIT_TRANSFER_DIR=/var/lib/hilait-transfers
 StateDirectory=hilait hilait-transfers
 StateDirectoryMode=0700
-ExecStart=/opt/hilait-venv/bin/hilait serve --lan --port 8765
+ExecStart=/opt/hilait-venv/bin/hilait serve --port 8765
 Restart=on-failure
 # A review process that runs out of memory must not stop Hilait.
 OOMPolicy=continue

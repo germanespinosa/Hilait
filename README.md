@@ -8,29 +8,48 @@ You sign in with a passkey (fingerprint, face or device PIN), and everything pri
 
 ## Install and start
 
-Python 3.11 or newer is required. A virtual environment is recommended.
+**Linux and macOS**, in a terminal:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hilait-dev/hilait/main/install.sh | sh
+```
+
+**Windows**, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/hilait-dev/hilait/main/install.ps1 | iex
+```
+
+The installer looks for Python 3.11 or newer and offers to install it if it is missing. Then it asks when Hilait should run (always, or only when you start it), how you will open it, and which port to use. It shows what it is about to do before it changes anything, and ends with the link to create your passkey.
+
+| | Always | Only when you start it |
+| --- | --- | --- |
+| **Linux** | A systemd service with an account of its own. It starts with the computer. Needs `sudo` | The `hilait` command |
+| **macOS, Windows** | In the background, from when you sign in to the computer | The `hilait` command |
+
+Run the same command again to update; settings and data stay. To give the answers as options, or to remove Hilait and keep its data:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hilait-dev/hilait/main/install.sh | sh -s -- --help
+curl -fsSL https://raw.githubusercontent.com/hilait-dev/hilait/main/install.sh | sh -s -- --uninstall
+```
+
+You can read [install.sh](install.sh), [install.ps1](install.ps1) and [deploy/install.py](deploy/install.py) first, and run them from a copy of this repository.
+
+<details>
+<summary>Install it by hand</summary>
 
 ```bash
 python -m venv .venv
-# Windows: .venv\Scripts\activate
+# Windows (Command Prompt): .venv\Scripts\activate
 # Linux/macOS: source .venv/bin/activate
-python -m pip install .
-hilait serve --open
-```
-
-To install straight from GitHub **without Git installed**:
-
-```bash
 python -m pip install 'https://github.com/hilait-dev/Hilait/archive/refs/heads/main.zip'
 hilait serve --open
 ```
 
-The `git+https://...` form also works, but it requires the `git` executable on the server:
+For a Linux service, [deploy/hilait.service](deploy/hilait.service) is the systemd unit. It expects the program in `/opt/hilait-venv` and a system account called `hilait`.
 
-```bash
-python -m pip install git+https://github.com/hilait-dev/Hilait.git
-hilait serve --open
-```
+</details>
 
 ### Create your passkey first
 
@@ -60,7 +79,7 @@ The key that opens your data exists only in memory. After a reboot, crash or upd
 
 **Settings → Updates** lists every release with what changed, preselects the latest, and lets you install any listed version. Hilait installs it, restarts, and the page shows the progress and reloads by itself; then you unlock it. Updates are confirmed with your passkey. Open SSH sessions close and active agent access ends during the restart.
 
-Because the service runs unprivileged, enable this once on a Linux systemd server:
+Because the service runs unprivileged, this needs a small helper on a Linux systemd server. The installer offers it; to add it later, run this once:
 
 ```bash
 sudo /opt/hilait-venv/bin/hilait updater install

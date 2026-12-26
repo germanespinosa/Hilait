@@ -292,8 +292,7 @@ def install_service(plan, source: str, version: str) -> None:
         run([VENV / "bin" / "hilait", "updater", "install"], "Allowing updates from the browser", root=True)
     run(["systemctl", "restart", "hilait"], root=True)
     wait_until_up(plan.port, journal(since))
-    show_link(journal(since), plan.address, plan.where, plan.port, bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")),
-              "run the installer again")
+    show_link(journal(since), plan.address, plan.where, plan.port, bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")))
     print("Status: systemctl status hilait\nLog:    sudo journalctl -u hilait")
 
 

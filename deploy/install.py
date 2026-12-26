@@ -239,8 +239,8 @@ def service_python() -> str:
 
 
 def unit_text(template: str, port: int, lan: bool) -> str:
-    start = f"ExecStart={VENV}/bin/hilait serve{' --lan' if lan else ''} --port {port}"
-    text, count = re.subn(r"(?m)^ExecStart=.*$", start, template)
+    start = f"ExecStart={VENV.as_posix()}/bin/hilait serve{' --lan' if lan else ''} --port {port}"
+    text, count = re.subn(r"(?m)^ExecStart=.*$", lambda _: start, template)
     if count != 1:
         raise Stop("The service file is not what the installer expected.")
     return text
@@ -416,9 +416,6 @@ main()
     wait_until_up(port, background_log)
 
 
-RESTART = f"launchctl kickstart -k gui/{os.getuid()}/{AGENT}" if MACOS else "sign out of Windows and in again"
-
-
 def install_user(plan, ask: Ask, source: str, version: str) -> None:
     print()
     APP_DIR.mkdir(parents=True, exist_ok=True)
@@ -429,7 +426,7 @@ def install_user(plan, ask: Ask, source: str, version: str) -> None:
     if plan.service:
         start_background(plan.port)
         add_to_path(ask)
-        show_link(background_log, plan.address, plan.where, plan.port, True, RESTART)
+        show_link(background_log, plan.address, plan.where, plan.port, True, "run the installer again")
         print(f"Log: {LOG}")
         return
     now = add_to_path(ask)
@@ -451,7 +448,10 @@ def update_user(ask: Ask, source: str, version: str) -> None:
     old = installed(python)
     print(f"\nHilait {old} is already installed.")
     if newer_or_same(old, version):
-        print("That is the newest version, so there is nothing to do.")
+        print("That is the newest version.")
+        if settings["background"] and ask.confirm("Restart it? Open sessions close, and you get a new setup link if you have no passkey yet.", False):
+            start_background(settings["port"])
+            show_link(background_log, f"http://localhost:{settings['port']}", "local", settings["port"], True, "run the installer again")
         return
     print("Updating keeps your settings and data." + (" Open sessions close, and Hilait is locked until you sign in again."
                                                       if settings["background"] else " Stop Hilait first if it is running."))

@@ -85,6 +85,6 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: |
-          irm "$env:HILAIT_BASE/install.ps1" | iex 2>&1 | Tee-Object -Variable output
+          irm "$env:HILAIT_BASE/install.ps1" | iex | Tee-Object -Variable output
           if ("$output" -notmatch 'When should Hilait run') { throw 'the questions did not start' }
           exit 0

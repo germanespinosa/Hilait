@@ -4,7 +4,7 @@
     {
       "version": "1.0.17",
       "date": "2026-12-26",
-      "commit": "",
+      "commit": "7581a60fa3f6cfbf2d92fa2642eebcb915476f1c",
       "notes": [
         "The agent session logs and the report open in a tab of their own, so you can keep working next to them. Reload, bookmarks and the browser's Back button work there. On phones they still open inside the page.",
         "The report can be printed or saved as a PDF with \"Print or PDF\". It prints what you see: the period, the filters and the sessions you have listed."

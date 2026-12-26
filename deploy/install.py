@@ -43,6 +43,7 @@ VENV, UNIT, DATA, ACCOUNT = Path("/opt/hilait-venv"), Path("/etc/systemd/system/
 AGENT = "dev.hilait.hilait"
 PLIST = HOME / "Library" / "LaunchAgents" / f"{AGENT}.plist"
 LOG = HOME / "Library" / "Logs" / "Hilait.log" if MACOS else APP_DIR / "hilait.log"
+RESTART_QUESTION = "Restart it? Open sessions close, and you get a new setup link if you have no passkey yet."
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
@@ -214,7 +215,9 @@ def show_link(log, address: str, where: str, port: int, desktop: bool, restart: 
     if where == "domain":
         print(f"\nPoint your reverse proxy for {address} to port {port} of this computer first.")
     link = f"{address}/#setup={token}"
-    print(f"\n{'Then open' if where != 'local' else 'Open'} this link to create your passkey. It works once, for 15 minutes. Do not share it.\n\n  {link}\n")
+    print(f"\n{'Then open' if where in ('tunnel', 'domain') else 'Open'} this link to create your passkey. It works once, for 15 minutes. Do not share it.\n\n  {link}\n")
+    if where == "again":
+        print(f"If you use your own domain, put it in front instead:\n\n  https://<your domain>/#setup={token}\n")
     print(f"For a new link, restart Hilait: {restart}\n")
     if where == "local" and desktop:
         webbrowser.open(link)
@@ -290,7 +293,7 @@ def install_service(plan, source: str, version: str) -> None:
     run(["systemctl", "restart", "hilait"], root=True)
     wait_until_up(plan.port, journal(since))
     show_link(journal(since), plan.address, plan.where, plan.port, bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")),
-              "sudo systemctl restart hilait")
+              "run the installer again")
     print("Status: systemctl status hilait\nLog:    sudo journalctl -u hilait")
 
 
@@ -300,17 +303,24 @@ def update_service(ask: Ask, source: str, version: str) -> None:
     if not found:
         raise Stop(f"{UNIT} exists, but it does not start Hilait the usual way. Nothing was changed.")
     python, old = venv_python(Path(found[1])), installed(venv_python(Path(found[1])))
+    port = re.search(r"--port[ =](\d+)", found[2])
+    port = int(port[1]) if port else 8765
     print(f"\nHilait {old or '(unknown version)'} is already installed as a service.")
     if newer_or_same(old, version):
-        print("That is the newest version, so there is nothing to do.")
+        print("That is the newest version.")
+        if ask.confirm(RESTART_QUESTION, False):
+            since = time.time()
+            run(["systemctl", "restart", "hilait"], root=True)
+            wait_until_up(port, journal(since))
+            show_link(journal(since), f"http://localhost:{port}", "again", port, False, "run the installer again")
         return
     print("Updating keeps your settings and data. Open sessions close, and Hilait is locked until you sign in again.")
     if not ask.confirm(f"Update it to {version}?"):
         raise Stop("Nothing was changed.")
     pip_install(python, source, version, root=True)
-    since, port = time.time(), re.search(r"--port[ =](\d+)", found[2])
+    since = time.time()
     run(["systemctl", "restart", "hilait"], root=True)
-    wait_until_up(int(port[1]) if port else 8765, journal(since))
+    wait_until_up(port, journal(since))
     print("\nHilait is running. Sign in to unlock it.")
 
 
@@ -452,7 +462,7 @@ def update_user(ask: Ask, source: str, version: str) -> None:
     print(f"\nHilait {old} is already installed.")
     if newer_or_same(old, version):
         print("That is the newest version.")
-        if settings["background"] and ask.confirm("Restart it? Open sessions close, and you get a new setup link if you have no passkey yet.", False):
+        if settings["background"] and ask.confirm(RESTART_QUESTION, False):
             start_background(settings["port"])
             show_link(background_log, f"http://localhost:{settings['port']}", "local", settings["port"], True, "run the installer again")
         return

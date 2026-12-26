@@ -2,6 +2,15 @@
   "repo": "hilait-dev/Hilait",
   "releases": [
     {
+      "version": "1.0.15",
+      "date": "2026-12-26",
+      "commit": "",
+      "notes": [
+        "The report now puts the review scores first: averages and spread for each score, scores over time, a comparison of agents or machines, and every agent on every machine.",
+        "Click anything in the report to dig down: an agent, a machine, a day, an hour, a score or a flag. The whole report narrows to it, down to the single sessions behind it."
+      ]
+    },
+    {
       "version": "1.0.14",
       "date": "2026-12-25",
       "commit": "5b432f48e5f2270b6f773dd27985bf4eefa10be7",

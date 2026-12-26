@@ -1,9 +1,11 @@
 """The report counts what agents did while the log is written, so opening it never reads the log."""
 import base64
+from pathlib import Path
 
 import httpx
 import pytest
 
+import hilait.server as server
 from hilait.server import create_app
 from hilait.storage import Audit
 from test_activity_index import REAL_SLEEP, indexed, paused, reads, settle  # noqa: F401
@@ -140,3 +142,8 @@ async def test_the_report_joins_counts_and_reviews(tmp_path, unlock):
     assert report["loading"] is None and rows["s1"]["agent"] == "Ada" and rows["s2"]["agent"] == "Bob"
     assert [rows["s1"][name] for name in ("safety", "purpose", "correctness")] == [9, 8, 7]
     assert rows["s1"]["flags"] == {"wrong": 2, "dangerous": 1} and rows["s2"]["safety"] is None
+
+
+def test_the_report_page_never_builds_markup_from_names():
+    script = (Path(server.__file__).parent / "static" / "report.js").read_text(encoding="utf-8")
+    assert "innerHTML" not in script and "insertAdjacentHTML" not in script and "outerHTML" not in script

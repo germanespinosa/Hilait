@@ -6,7 +6,7 @@ lives, and the invariants that changes must preserve. The user-facing
 behaviour is documented in [README.md](../README.md); credential handling is
 documented in [CREDENTIAL_SECURITY.md](CREDENTIAL_SECURITY.md).
 
-*Last reviewed for package version **1.0.14** (passkey-only sign-in, vault, backups),
+*Last reviewed for package version **1.0.15** (passkey-only sign-in, vault, backups),
 2026-12-24.* Update this file
 whenever a change alters the architecture, an API, a stored file, or an
 invariant listed below.
@@ -470,6 +470,11 @@ depending on `sudo_policy` (`runtime.sudo_consents`, in memory).
 * `GET /api/report` joins those counts with `reviews.enc`: one row per session, for the page to filter and group in the
   viewer's time zone. In `report.js`, agents keep their colour whatever is filtered (`--tone-1…5` in `app.css`, checked for
   colour-blind viewers in both themes; the rest are grey), and names are only ever inserted with `textContent`.
+  Every mark can be clicked: `slice(dimension, value, label, test)` adds or removes one entry of `slices`, and clicked periods
+  are stacked in `zoom` (month, week, day, hour). `draw()` rebuilds everything from `pick()`, the rows that match all slices; a
+  chart that offers a dimension uses `pick('that dimension')` and fades what is not selected instead of hiding it. The score
+  charts follow `filters.axis` (`worst` is the lowest score of a session). New marks go through `hint(node, title, lines, act)`,
+  which adds the tooltip, the click and the keyboard.
 * In-memory indexes (`_grants`, `_summaries`, `_grant_last`, `_hashes`) make
   `session(grant_id)` and log summaries cheap; `session()` re-verifies each
   record's hash and links.

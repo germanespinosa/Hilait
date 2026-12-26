@@ -184,12 +184,16 @@ Hilait encrypts audit records and links them with a SHA-256 hash chain. Each rec
 
 #### Reports
 
-**Agent session logs → Report** shows how your agents are used and how they behave. Filter by period, agent, and machine; click an agent's name to see only that agent.
+**Agent session logs → Report** shows how your agents score, how they are used, and how they behave.
 
-- **Usage:** sessions, session time, commands, and terminal output over time, an agent-by-agent comparison, machines, working hours, file actions, and sudo requests.
-- **Behavior:** average review scores, actions flagged in reviews, how sessions ended, takeovers and errors, and the reviewed sessions with the lowest scores.
+**Dig down by clicking.** Click an agent, a machine, a day, an hour box, a score, a flag, or an ending, and the whole report narrows to it. Clicking a period opens it: months into weeks or days, days into hours. What you picked is shown at the top; click an entry there to take it away, or **Clear all**. **See … sessions** jumps to the matching sessions, and clicking one opens its log.
 
-**Show numbers** turns every chart into a table. Session time runs from the opening of the connection to its last activity, waiting included. Commands are the lines an agent sent to the terminal. Scores and flags cover reviewed sessions only. Deleted sessions disappear from the report too.
+- **Scores:** the average and spread of safety, purpose alignment, and correctness, and of each session's lowest score. Pick one of the four to see it over time, by agent or machine, and for every agent on every machine, with the actions that reviews flagged.
+- **Sessions:** the sessions behind the current selection, lowest score first.
+- **Usage:** sessions, session time, commands, and terminal output over time, an agent-by-agent comparison, machines, working hours (all sessions or only those with low scores), file actions, and sudo requests.
+- **Behavior:** how sessions ended, takeovers, and errors.
+
+Scores below 7 are marked as medium and below 4 as low. An average of only a few reviews says little, so check how many there are. **Show numbers** turns the charts into tables. Session time runs from the opening of the connection to its last activity, waiting included. Commands are the lines an agent sent to the terminal. Scores and flags cover reviewed sessions only. Deleted sessions disappear from the report too.
 
 #### Export the activity log
 

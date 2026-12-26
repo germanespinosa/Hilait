@@ -1,11 +1,15 @@
 // The Report tab of the Logs window: usage and behaviour of the agents, drawn from one row of counts per session.
 // Everything is filtered and grouped here, so changing a filter is instant and days follow the viewer's time zone.
+// Every mark is a way in: clicking it adds a slice (agent, machine, hour, score…) or zooms the time, down to single sessions.
 (() => {
   'use strict';
   const DAY = 86400000, HUES = 5;
   const SVG = 'http://www.w3.org/2000/svg';
   const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-  const filters = { days: 30, agent: '', machine: '', measure: 'sessions', table: false };
+  // Kept while the page is open, so coming back from a session shows the same report.
+  const filters = { days: 30, measure: 'sessions', table: false, axis: 'worst', by: 'agent', heat: 'sessions', order: 'score', listed: 10 };
+  const slices = new Map(); // dimension → { value, label, test(row) }
+  const zoom = []; // clicked periods, each inside the one before: { from, to, title }
 
   // Names come from agents and connections: always textContent, never markup.
   function el(tag, className, text) {
@@ -48,6 +52,9 @@
   };
   const FLAGS = [['dangerous', 'Dangerous'], ['problematic', 'Problematic'], ['wrong', 'Wrong'], ['unnecessary', 'Unnecessary']];
   const AXES = [['safety', 'Safety'], ['purpose', 'Purpose alignment'], ['correctness', 'Correctness']];
+  const SCORES = [['worst', 'Lowest score'], ...AXES];
+  const band = score => score < 4 ? 'low' : score < 7 ? 'mid' : 'high';
+  const BANDS = [['low', 'Low', 0, 3], ['mid', 'Medium', 4, 6], ['high', 'High', 7, 10]];
   const ENDS = [['finished', 'Finished by the agent'], ['closed', 'Connection closed'], ['idle', 'Closed after inactivity'],
     ['revoked', 'Access revoked'], ['denied', 'Request denied'], ['expired', 'Request not answered'], [null, 'Still open or unknown']];
   const ACTIONS = [['looks', 'Folders and file details'], ['reads', 'Files read'],
@@ -61,7 +68,9 @@
       row.connection = row.connection || 'Unknown machine';
       row.at = new Date(row.start);
       row.time = row.opened ? Math.max(0, new Date(row.last) - new Date(row.opened)) : 0;
-      row.reviewed = row.safety != null;
+      const given = AXES.map(([axis]) => row[axis]).filter(score => score != null);
+      row.worst = given.length ? Math.min(...given) : null;
+      row.reviewed = row.worst != null;
       return row;
     }).sort((a, b) => a.at - b.at);
   }
@@ -77,23 +86,25 @@
   }
   const sum = (rows, of) => rows.reduce((total, row) => total + of(row), 0);
   const mean = values => values.length ? values.reduce((a, b) => a + b, 0) / values.length : null;
+  const scored = (rows, axis) => rows.map(row => row[axis]).filter(score => score != null);
+  const plural = (count, name) => `${whole(count)} ${name}${count === 1 ? '' : 's'}`;
   function dayStart(date) { return new Date(date.getFullYear(), date.getMonth(), date.getDate()); }
 
   function show(root, first, { load, open }) {
     let rows = read(first), tones = palette(rows), loading = first.loading;
     root.className = 'report';
-    const note = el('div'), bar = el('div', 'report-filters'), legend = el('div', 'report-agents'), body = el('div');
+    const note = el('div'), bar = el('div', 'report-filters'), sliced = el('div', 'report-slices'), legend = el('div', 'report-agents'), body = el('div');
     const tip = el('div', 'report-tip hidden');
     tip.setAttribute('role', 'status');
-    add(root, note, bar, legend, body, tip);
+    add(root, note, bar, sliced, legend, body, tip);
 
     // ---- tooltip, for the pointer and for the keyboard ----
-    function hint(node, title, lines) {
+    function hint(node, title, lines, act) {
       const place = (x, y) => {
         tip.replaceChildren(el('strong', '', title), ...lines.map(([tone, value, name]) => {
           const line = el('div', 'report-tip-line');
           return add(line, tone == null ? null : el('i', `tone-${tone}`), el('b', '', value), el('span', '', name));
-        }));
+        }), ...(act ? [el('em', '', act.text || 'Click to look closer')] : []));
         tip.classList.remove('hidden');
         const box = tip.getBoundingClientRect();
         tip.style.left = `${Math.max(8, Math.min(x + 14, innerWidth - box.width - 8))}px`;
@@ -106,14 +117,46 @@
       node.addEventListener('blur', hide);
       node.setAttribute('tabindex', '0');
       node.setAttribute('aria-label', `${title}: ${lines.map(([, value, name]) => `${value} ${name}`).join(', ')}`);
-      if (!node.hasAttribute('role')) node.setAttribute('role', 'img');
+      if (act) clickable(node, title, act.go);
+      else if (!node.hasAttribute('role')) node.setAttribute('role', 'img');
       return node;
     }
+    function clickable(node, name, go) {
+      node.classList.add('report-click');
+      node.dataset.key = name;
+      if (node.tagName !== 'BUTTON') {
+        node.setAttribute('role', 'button');
+        node.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); go(); draw(node); } };
+      }
+      node.onclick = () => { go(); draw(node); };
+      return node;
+    }
+
+    // ---- slices ----
+    function slice(dimension, value, label, test) {
+      return { on: slices.get(dimension)?.value === value, go() {
+        filters.listed = 10;
+        if (slices.get(dimension)?.value === value) slices.delete(dimension); else slices.set(dimension, { value, label, test });
+      } };
+    }
+    const byName = {
+      agent: name => slice('agent', name, name, row => row.agent === name),
+      machine: name => slice('machine', name, name, row => row.connection === name),
+    };
+    const byScore = (axis, low, high) => slice('score', `${axis} ${low}-${high}`,
+      `${SCORES.find(([key]) => key === axis)[1]} ${low === high ? low : `${low}–${high}`}`, row => row[axis] != null && row[axis] >= low && row[axis] <= high);
+    const has = (key, name) => slice('has', key, name, row => (key in row ? row[key] : row.flags[key]) > 0);
+    /** Rows in the period that match every slice, except the named ones: a chart does not hide what it can still offer. */
+    const pick = (...skip) => {
+      const tests = [...slices].filter(([dimension]) => !skip.includes(dimension)).map(([, item]) => item.test);
+      return inPeriod.filter(row => tests.every(test => test(row)));
+    };
+    const faded = (dimension, on) => slices.has(dimension) && !on ? ' off' : '';
     /** [tone, name, amount] per agent; agents without a colour are one group unless one of them is selected. */
     function byAgent(part, of) {
       const totals = new Map();
       for (const row of part) {
-        const tone = tones.get(row.agent), name = tone || filters.agent ? row.agent : 'Other agents';
+        const tone = tones.get(row.agent), name = tone || slices.has('agent') ? row.agent : 'Other agents';
         const entry = totals.get(name) || [tone, name, 0];
         entry[2] += of(row);
         totals.set(name, entry);
@@ -122,35 +165,53 @@
     }
     function card(title, text, wide) {
       const section = el('section', `report-card${wide ? ' wide' : ''}`);
+      section.dataset.card = title;
       return add(section, add(el('header'), add(el('div'), el('h3', '', title), text ? el('p', '', text) : null)));
     }
     function table(headings, lines) {
       const node = el('table', 'report-table');
       add(node, add(el('thead'), add(el('tr'), ...headings.map(text => { const cell = el('th', '', text); cell.scope = 'col'; return cell; }))));
       return add(el('div', 'report-scroll'), add(node, add(el('tbody'), ...lines.map(line => add(el('tr'), ...line.map((text, index) => {
-        const cell = el(index ? 'td' : 'th', '', text);
+        const cell = el(index ? 'td' : 'th', '', text instanceof Node ? null : text);
+        if (text instanceof Node) cell.append(text);
         if (!index) cell.scope = 'row';
         return cell;
       }))))));
     }
-    /** Horizontal bars, split by agent. items: [name, rows, amount of one row]. */
+    /** Horizontal bars, split by agent. items: [name, rows, amount of one row, slice]. */
     function bars(items, format = whole, empty = 'Nothing in this period.') {
-      const lines = items.map(([name, part, of]) => ({ name, parts: byAgent(part, of) }))
+      const lines = items.map(([name, part, of, act]) => ({ name, act, parts: byAgent(part, of) }))
         .map(line => ({ ...line, total: line.parts.reduce((total, part) => total + part[2], 0) }));
       const most = Math.max(...lines.map(line => line.total), 0);
       if (!most) return el('p', 'report-empty', empty);
       if (filters.table) {
         const names = [...new Set(lines.flatMap(line => line.parts.map(part => part[1])))];
-        return table(['', ...names, 'Total'], lines.map(line => [line.name,
+        return table(['', ...names, 'Total'], lines.map(line => [line.act ? link(line.name, line.act) : line.name,
           ...names.map(name => format(line.parts.find(part => part[1] === name)?.[2] || 0)), format(line.total)]));
       }
       return add(el('div', 'report-bars'), ...lines.map(line => {
-        const row = el('div', 'report-bar'), track = el('div', 'report-track'), fill = el('div', 'report-fill');
+        const row = el('div', `report-bar${line.act && [...slices.values()].some(item => item.label === line.name) ? ' on' : ''}`), track = el('div', 'report-track'), fill = el('div', 'report-fill');
         fill.style.width = `${line.total / most * 100}%`;
         line.parts.forEach(part => { const piece = el('i', `tone-${part[0]}`); piece.style.flexGrow = part[2]; fill.append(piece); });
         add(row, el('span', 'report-name', line.name), add(track, line.total ? fill : null), el('b', '', format(line.total)));
-        return hint(row, line.name, line.total ? line.parts.map(([tone, name, amount]) => [tone, format(amount), name]) : [[null, format(0), '']]);
+        return hint(row, line.name, line.total ? line.parts.map(([tone, name, amount]) => [tone, format(amount), name]) : [[null, format(0), '']], line.total ? line.act : null);
       }));
+    }
+    function link(name, act, tone) {
+      const node = el('button', `report-link${act.on ? ' on' : ''}`, name);
+      node.type = 'button'; node.title = act.on ? 'Show all again' : `Show only ${name}`;
+      if (tone != null) node.prepend(el('i', `tone-${tone}`));
+      return clickable(node, name, act.go);
+    }
+    function group(part, key) {
+      const groups = new Map();
+      part.forEach(row => { if (!groups.has(row[key])) groups.set(row[key], []); groups.get(row[key]).push(row); });
+      return groups;
+    }
+    function choice(name, options, key) {
+      const node = el('div', 'report-switch');
+      node.setAttribute('role', 'group'); node.setAttribute('aria-label', name);
+      return add(node, ...options.map(([value, text]) => button(text, filters[key] === value, () => { filters[key] = value; })));
     }
 
     // ---- the pieces ----
@@ -159,7 +220,7 @@
       const delta = (value, earlier) => {
         if (!before || !earlier) return null;
         const change = Math.round((value - earlier) / earlier * 100);
-        return el('small', '', change ? `${change > 0 ? '▲' : '▼'} ${Math.abs(change).toLocaleString()}% vs. previous ${filters.days} days` : `Same as previous ${filters.days} days`);
+        return el('small', '', change ? `${change > 0 ? '▲' : '▼'} ${Math.abs(change).toLocaleString()}% ${versus()}` : `No change ${versus()}`);
       };
       const tile = (name, of, format) => {
         const value = sum(now, of);
@@ -168,22 +229,29 @@
       return add(grid, tile('Sessions', () => 1, short), tile('Session time', row => row.time, duration), tile('Commands', row => row.commands, short),
         tile('Terminal output', row => row.output, bytes), tile('Files changed or copied', row => row.changes + row.copies, short), tile('Sudo requests', row => row.sudo, short));
     }
-    /** Days, or weeks and months for longer periods; empty ones included. */
-    function buckets(now) {
-      const today = dayStart(new Date());
-      let start = filters.days ? new Date(today.getFullYear(), today.getMonth(), today.getDate() - filters.days + 1) : dayStart(now[0].at);
-      const span = (today - start) / DAY, step = span <= 31 ? 'day' : span <= 200 ? 'week' : 'month';
-      if (step === 'week') start = new Date(start.getFullYear(), start.getMonth(), start.getDate() - (start.getDay() + 6) % 7);
-      if (step === 'month') start = new Date(start.getFullYear(), start.getMonth(), 1);
+    const versus = () => zoom.length ? 'vs. the time before' : `vs. previous ${filters.days} days`;
+    /** Months, weeks, days or hours, depending on how long the period is; empty ones included. */
+    function buckets(part) {
+      const { from, to } = period, span = (to - from) / DAY;
+      const step = span <= 1.1 ? 'hour' : span <= 32 ? 'day' : span <= 200 ? 'week' : 'month';
+      let start = from;
+      if (step === 'week') start = new Date(from.getFullYear(), from.getMonth(), from.getDate() - (from.getDay() + 6) % 7);
+      if (step === 'month') start = new Date(from.getFullYear(), from.getMonth(), 1);
       const list = [];
-      for (let at = start; at <= today;) {
-        const end = step === 'month' ? new Date(at.getFullYear(), at.getMonth() + 1, 1) : new Date(at.getFullYear(), at.getMonth(), at.getDate() + (step === 'day' ? 1 : 7));
-        const label = at.toLocaleDateString(undefined, step === 'month' ? { month: 'short', year: '2-digit' } : { month: 'short', day: 'numeric' });
-        list.push({ at, end, label, title: step === 'day' ? at.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' }) : step === 'week' ? `Week of ${label}` : at.toLocaleDateString(undefined, { month: 'long', year: 'numeric' }), rows: [] });
+      for (let at = start; at < to;) {
+        const [year, month, day, hour] = [at.getFullYear(), at.getMonth(), at.getDate(), at.getHours()];
+        let end = step === 'month' ? new Date(year, month + 1, 1) : step === 'hour' ? new Date(year, month, day, hour + 1) : new Date(year, month, day + (step === 'day' ? 1 : 7));
+        if (end <= at) end = new Date(at.getTime() + 3600000); // the hour that is repeated when the clocks go back
+        const date = at.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }), time = `${String(hour).padStart(2, '0')}:00`;
+        const label = step === 'hour' ? time : step === 'month' ? at.toLocaleDateString(undefined, { month: 'short', year: '2-digit' }) : date;
+        const title = step === 'hour' ? `${at.toLocaleDateString(undefined, { weekday: 'short' })}, ${date}, ${time}` : step === 'day' ? at.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })
+          : step === 'week' ? `Week of ${date}` : at.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+        const range = { from: at < from ? from : at, to: end > to ? to : end, title };
+        list.push({ at, end, label, title, rows: [], act: range.from <= from && range.to >= to ? null : { text: step === 'hour' ? 'Click to see this hour' : `Click to open this ${step}`, go() { filters.listed = 10; zoom.push(range); } } });
         at = end;
       }
       let index = 0;
-      for (const row of now) {
+      for (const row of part) {
         while (index < list.length - 1 && row.at >= list[index].end) index += 1;
         list[index].rows.push(row);
       }
@@ -195,15 +263,15 @@
       const top = Math.max(Math.ceil(most / step), 1) * step;
       return { top, ticks: Array.from({ length: Math.round(top / step) + 1 }, (_, index) => index * step) };
     }
-    function frame(box, height, top, ticks, format, list) {
+    function frame(box, height, top, ticks, format, list, lift = 0, space = 72) {
       const width = Math.max(280, box.clientWidth), left = 48, right = 8, plot = height - 26;
       const svg = shape('svg', { width, height, viewBox: `0 0 ${width} ${height}` }, 'report-plot');
-      const y = value => plot - value / top * (plot - 10), band = (width - left - right) / list.length;
+      const y = value => plot - lift - value / top * (plot - 10 - lift), band = (width - left - right) / list.length;
       ticks.forEach(value => {
         svg.append(shape('line', { x1: left, x2: width - right, y1: y(value), y2: y(value) }, 'report-grid'));
         const text = shape('text', { x: left - 8, y: y(value) + 4, 'text-anchor': 'end' }); text.textContent = format(value); svg.append(text);
       });
-      const every = Math.ceil(list.length / Math.max(2, Math.floor((width - left) / 72)));
+      const every = Math.ceil(list.length / Math.max(2, Math.floor((width - left) / space)));
       list.forEach((item, index) => {
         if ((list.length - 1 - index) % every) return;
         const middle = left + band * (index + .5), edge = middle > width - 26;
@@ -212,79 +280,197 @@
       });
       return { svg, y, plot, band, left, width };
     }
+    /** Columns split by agent. items: { label, title, parts, act, off }. */
+    function columns(box, items, top, ticks, format, tick, space) {
+      const { svg, y, plot, band, left } = frame(box, 220, top, ticks, tick, items, 0, space);
+      const width = Math.min(24, Math.max(2, band * .68));
+      items.forEach((item, index) => {
+        const group = shape('g', {}, `report-column${item.off || ''}`), x = left + band * index;
+        group.append(shape('rect', { x, y: 0, width: band, height: plot }, 'report-hit'));
+        let base = 0;
+        item.parts.forEach(([tone, , amount], place) => {
+          const last = place === item.parts.length - 1, bottom = y(base) - (place ? 2 : 0);
+          base += amount;
+          const height = Math.max(1, bottom - y(base)), round = last ? Math.min(4, height, width / 2) : 0;
+          const at = x + (band - width) / 2, topEdge = bottom - height;
+          group.append(shape('path', { d: `M${at},${bottom}V${topEdge + round}q0,${-round} ${round},${-round}h${width - 2 * round}q${round},0 ${round},${round}V${bottom}z` }, `tone-${tone}`));
+        });
+        const lines = item.parts.map(([tone, name, amount]) => [tone, format(amount), name]);
+        svg.append(hint(group, item.title, lines.length > 1 ? [...lines, [null, format(base), 'in total']] : lines.length ? lines : [[null, 'Nothing', 'here']], lines.length ? item.act : null));
+      });
+      box.replaceChildren(svg);
+    }
+    const agentNames = parts => [...new Map(parts.flat().sort((a, b) => (a[0] || 99) - (b[0] || 99)).map(part => [part[1], part])).keys()];
+    const total = part => part.reduce((sofar, entry) => sofar + entry[2], 0);
     function timeline(now) {
       const measure = MEASURES[filters.measure], { list, step } = buckets(now);
-      const section = card(`${measure.name} per ${step}`, '', true), box = el('div', 'report-chart');
-      const choice = el('div', 'report-switch');
-      choice.setAttribute('role', 'group'); choice.setAttribute('aria-label', 'What to show');
-      for (const [key, item] of Object.entries(MEASURES)) choice.append(button(item.name, filters.measure === key, () => { filters.measure = key; }));
-      section.querySelector('header').append(choice);
+      const section = card(`${measure.name} per ${step}`, list.some(item => item.act) ? `Click ${step === 'hour' ? 'an' : 'a'} ${step} to look closer.` : '', true), box = el('div', 'report-chart');
+      section.dataset.card = 'Timeline';
+      section.querySelector('header').append(choice('What to show', Object.entries(MEASURES).map(([key, item]) => [key, item.name]), 'measure'));
       section.append(box);
-      const parts = list.map(item => byAgent(item.rows, measure.of));
-      const totals = parts.map(part => part.reduce((total, entry) => total + entry[2], 0));
+      list.forEach(item => { item.parts = byAgent(item.rows, measure.of); });
       if (filters.table) {
-        const names = [...new Map(parts.flat().sort((a, b) => (a[0] || 99) - (b[0] || 99)).map(part => [part[1], part])).keys()];
-        box.append(table(['', ...names, 'Total'], list.map((item, index) => [item.label, ...names.map(name => measure.format(parts[index].find(part => part[1] === name)?.[2] || 0)), measure.format(totals[index])])));
+        const names = agentNames(list.map(item => item.parts));
+        box.append(table(['', ...names, 'Total'], list.map(item => [item.act ? link(item.label, item.act) : item.label, ...names.map(name => measure.format(item.parts.find(part => part[1] === name)?.[2] || 0)), measure.format(total(item.parts))])));
         return section;
       }
       section.draw = () => {
-        const most = Math.max(...totals), { top, ticks } = scale(most || 1, most < 4 * (measure.unit || 0) ? 60000 * 15 : measure.unit);
-        const { svg, y, plot, band, left } = frame(box, 220, top, filters.measure === 'sessions' ? ticks.filter(Number.isInteger) : ticks, measure.tick, list);
-        const width = Math.min(24, Math.max(2, band * .68));
-        list.forEach((item, index) => {
-          const group = shape('g', {}, 'report-column'), x = left + band * index;
-          group.append(shape('rect', { x, y: 0, width: band, height: plot }, 'report-hit'));
-          let base = 0;
-          parts[index].forEach(([tone, , amount], place) => {
-            const last = place === parts[index].length - 1, bottom = y(base) - (place ? 2 : 0);
-            base += amount;
-            const height = Math.max(1, bottom - y(base)), round = last ? Math.min(4, height, width / 2) : 0;
-            const at = x + (band - width) / 2, topEdge = bottom - height;
-            group.append(shape('path', { d: `M${at},${bottom}V${topEdge + round}q0,${-round} ${round},${-round}h${width - 2 * round}q${round},0 ${round},${round}V${bottom}z` }, `tone-${tone}`));
-          });
-          const lines = parts[index].map(([tone, name, amount]) => [tone, measure.format(amount), name]);
-          svg.append(hint(group, item.title, lines.length > 1 ? [...lines, [null, measure.format(totals[index]), 'in total']] : lines.length ? lines : [[null, 'No activity', '']]));
-        });
+        const most = Math.max(...list.map(item => total(item.parts))), { top, ticks } = scale(most || 1, most < 4 * (measure.unit || 0) ? 60000 * 15 : measure.unit);
+        columns(box, list, top, filters.measure === 'sessions' ? ticks.filter(Number.isInteger) : ticks, measure.format, measure.tick);
+      };
+      return section;
+    }
+
+    // ---- scores ----
+    const axisName = () => SCORES.find(([key]) => key === filters.axis)[1];
+    /** A bar split into low, medium and high scores. */
+    function split(part, axis) {
+      const values = scored(part, axis), node = el('div', 'report-split');
+      for (const [key, name, low, high] of BANDS) {
+        const count = values.filter(score => band(score) === key).length;
+        if (!count) continue;
+        const act = byScore(axis, low, high), piece = el('i', `band-${key}${slices.get('score')?.value.startsWith(`${axis} `) && !act.on ? ' off' : ''}`);
+        piece.style.flexGrow = count;
+        node.append(hint(piece, `${SCORES.find(([item]) => item === axis)[1]}: ${name} (${low}–${high})`, [[null, whole(count), count === 1 ? 'session' : 'sessions'], [null, `${Math.round(count / values.length * 100)}%`, 'of the reviewed']], act));
+      }
+      return node;
+    }
+    function scoreTiles(now, before) {
+      const base = pick('score');
+      return add(el('div', 'report-tiles report-scores'), ...SCORES.map(([axis, name]) => {
+        const values = scored(now, axis), value = mean(values), old = before && mean(scored(before, axis));
+        const tile = el('div', `report-tile${filters.axis === axis ? ' active' : ''}`), pickAxis = el('button', '', name);
+        pickAxis.type = 'button'; pickAxis.setAttribute('aria-pressed', String(filters.axis === axis)); pickAxis.title = `Show ${name.toLowerCase()} in the charts below`;
+        clickable(pickAxis, `axis ${axis}`, () => { filters.axis = axis; });
+        const low = values.filter(score => score < 7).length, change = old == null || value == null ? null : Math.round((value - old) * 10) / 10;
+        const big = add(el('strong', value == null ? '' : `report-${band(value)}`), document.createTextNode(value == null ? '–' : `${band(value) === 'high' ? '' : '⚠ '}${value.toFixed(1)}`), el('span', '', ' / 10'));
+        return add(tile, pickAxis, big, value == null ? el('small', '', 'Not scored') : split(base, axis),
+          value == null ? null : el('small', '', low ? `${whole(low)} of ${whole(values.length)} below 7` : `All ${whole(values.length)} at 7 or more`),
+          change == null ? null : el('small', '', change ? `${change > 0 ? '▲' : '▼'} ${Math.abs(change).toFixed(1)} ${versus()}` : `No change ${versus()}`));
+      }));
+    }
+    /** Every reviewed session as part of a bubble at its time and score, with the average as a line. */
+    function trend() {
+      const axis = filters.axis, { list, step } = buckets(pick('score').filter(row => row[axis] != null));
+      const section = card(`${axisName()} over time`, `Bubbles are sessions, larger when there are more of them. The line is the average per ${step}.`, true), box = el('div', 'report-chart');
+      section.dataset.card = 'Trend';
+      section.append(box);
+      if (filters.table) {
+        box.append(table(['', 'Reviewed', 'Average', 'Lowest', 'Below 7'], list.map(item => { const values = scored(item.rows, axis); return [item.act ? link(item.label, item.act) : item.label, whole(values.length), values.length ? mean(values).toFixed(1) : '–', values.length ? whole(Math.min(...values)) : '–', whole(values.filter(score => score < 7).length)]; })));
+        return section;
+      }
+      section.draw = () => {
+        const { svg, y, band: wide, left, width } = frame(box, 270, 10, [0, 4, 7, 10], whole, list, 12);
+        const cells = list.map(item => group(item.rows, axis)), most = Math.max(1, ...cells.flatMap(cell => [...cell.values()].map(part => part.length)));
+        const row = y(0) - y(1), room = Math.min(11, Math.max(4, wide / 2 - 1));
+        svg.prepend(shape('rect', { x: left, y: y(3.5), width: width - left - 8, height: y(-.5) - y(3.5) }, 'report-zone low'), shape('rect', { x: left, y: y(6.5), width: width - left - 8, height: y(3.5) - y(6.5) }, 'report-zone mid'));
+        list.forEach((item, index) => cells[index].forEach((part, score) => {
+          const x = left + wide * (index + .5), act = byScore(axis, score, score), node = shape('g', {}, `report-bubble${faded('score', slices.get('score')?.test(part[0]))}`);
+          node.append(shape('rect', { x: x - wide / 2, y: y(score) - row / 2, width: wide, height: row }, 'report-hit'),
+            shape('circle', { cx: x, cy: y(score), r: Math.max(3, room * Math.sqrt(part.length / most)) }, `band-${band(score)}`));
+          svg.append(hint(node, `${item.title}: ${axisName().toLowerCase()} ${score}`, byAgent(part, () => 1).map(([tone, name, count]) => [tone, whole(count), name]),
+            { text: 'Click to see these sessions', go() { item.act?.go(); if (!act.on) act.go(); } }));
+        }));
+        const points = list.map((item, index) => [left + wide * (index + .5), mean(scored(item.rows, axis))]).filter(point => point[1] != null).map(([x, value]) => `${x},${y(value)}`).join(' ');
+        svg.append(shape('polyline', { points }, 'report-line average'));
         box.replaceChildren(svg);
       };
       return section;
     }
-    function agents(now) {
-      const section = card('Agents side by side', 'Average review scores are out of 10.', true);
-      const groups = new Map();
-      now.forEach(row => { if (!groups.has(row.agent)) groups.set(row.agent, []); groups.get(row.agent).push(row); });
-      const lines = [...groups].sort((a, b) => b[1].length - a[1].length);
-      const node = table(['Agent', 'Sessions', 'Time', 'Commands', 'Files changed', 'Sudo', 'Reviewed', 'Safety', 'Purpose', 'Correctness'], lines.map(([agent, part]) => [agent,
-        whole(part.length), duration(sum(part, row => row.time)), whole(sum(part, row => row.commands)), whole(sum(part, row => row.changes + row.copies)),
-        whole(sum(part, row => row.sudo)), `${Math.round(part.filter(row => row.reviewed).length / part.length * 100)}%`, ...AXES.map(([axis]) => {
-          const value = mean(part.map(row => row[axis]).filter(score => score != null)); return value == null ? '–' : value.toFixed(1);
-        })]));
-      node.querySelectorAll('tbody th').forEach((cell, index) => cell.prepend(el('i', `tone-${tones.get(lines[index][0])}`)));
-      node.querySelectorAll('tbody tr').forEach(line => [...line.children].slice(-3).forEach(cell => {
-        const value = parseFloat(cell.textContent);
-        if (value < 7) { cell.className = value < 4 ? 'report-low' : 'report-mid'; cell.prepend('⚠ '); }
-      }));
+    function spread() {
+      const axis = filters.axis, base = pick('score').filter(row => row[axis] != null), section = card('How the scores are spread', `Number of sessions at each score, by agent: ${axisName().toLowerCase()}.`), box = el('div', 'report-chart');
+      const items = Array.from({ length: 11 }, (_, score) => { const act = byScore(axis, score, score); return { label: String(score), title: `${axisName()} ${score}`, parts: byAgent(base.filter(row => row[axis] === score), () => 1), act, off: faded('score', slices.get('score')?.test({ [axis]: score })) }; });
+      section.append(box);
+      if (filters.table) {
+        const names = agentNames(items.map(item => item.parts));
+        box.append(table(['Score', ...names, 'Total'], items.map(item => [link(item.label, item.act), ...names.map(name => whole(item.parts.find(part => part[1] === name)?.[2] || 0)), whole(total(item.parts))])));
+        return section;
+      }
+      section.draw = () => { const { top, ticks } = scale(Math.max(1, ...items.map(item => total(item.parts)))); columns(box, items, top, ticks.filter(Number.isInteger), whole, short, 26); };
+      return section;
+    }
+    function spark(list, tone) {
+      const svg = shape('svg', { width: 120, height: 28, viewBox: '0 0 120 28', 'aria-hidden': 'true' }, 'report-spark');
+      const points = list.map((item, index) => [4 + index / Math.max(1, list.length - 1) * 112, mean(scored(item.rows, filters.axis))]).filter(point => point[1] != null).map(([x, value]) => [x, 25 - value / 10 * 22]);
+      svg.append(shape('line', { x1: 4, x2: 116, y1: 25 - 7 / 10 * 22, y2: 25 - 7 / 10 * 22 }, 'report-grid'), shape('polyline', { points: points.map(point => point.join()).join(' ') }, 'report-line'));
+      if (points.length) svg.append(shape('circle', { cx: points.at(-1)[0], cy: points.at(-1)[1], r: 3.5 }, `tone-${tone}`));
+      return svg;
+    }
+    function tint(cell, value) {
+      if (value != null) { cell.classList.add(`cell-${band(value)}`); if (band(value) !== 'high') cell.prepend('⚠ '); }
+      return cell;
+    }
+    /** One line per agent or machine, the worst first. */
+    function scorecard() {
+      const key = filters.by === 'agent' ? 'agent' : 'connection', dimension = filters.by, axis = filters.axis;
+      const section = card('Who scores how', 'Lowest average first. The line shows how it moved, with 7 marked.', true);
+      section.querySelector('header').append(choice('Compare', [['agent', 'Agents'], ['machine', 'Machines']], 'by'));
+      const lines = [...group(pick(dimension), key)].filter(([, part]) => scored(part, axis).length).sort((a, b) => mean(scored(a[1], axis)) - mean(scored(b[1], axis)));
+      const node = table([filters.by === 'agent' ? 'Agent' : 'Machine', 'Reviewed', ...SCORES.map(([, name]) => name), 'Low · medium · high', 'Trend'], lines.map(([name, part]) => [
+        link(name, byName[dimension](name), dimension === 'agent' ? tones.get(name) : null), `${whole(scored(part, 'worst').length)} of ${whole(part.length)}`,
+        ...SCORES.map(([item]) => { const value = mean(scored(part, item)); return value == null ? '–' : tint(el('span', 'report-cell', value.toFixed(1)), value); }),
+        filters.table ? BANDS.map(([item]) => whole(scored(part, axis).filter(score => band(score) === item).length)).join(' · ') : split(part, axis),
+        spark(buckets(part).list, dimension === 'agent' ? tones.get(name) : 0)]));
+      node.querySelectorAll('tbody tr').forEach((line, index) => { if (faded(dimension, byName[dimension](lines[index][0]).on)) line.className = 'off'; });
       return add(section, node);
     }
-    function machines(now) {
-      const groups = new Map();
-      now.forEach(row => { if (!groups.has(row.connection)) groups.set(row.connection, []); groups.get(row.connection).push(row); });
+    function matrix() {
+      const axis = filters.axis, base = pick('agent', 'machine').filter(row => row[axis] != null), busiest = key => [...group(base, key)].sort((a, b) => b[1].length - a[1].length).slice(0, 8).map(([name]) => name);
+      const agentsShown = busiest('agent'), machinesShown = busiest('connection');
+      const section = card('Which agent on which machine', `Average ${axisName().toLowerCase()}. Click a box to see those sessions.${group(base, 'agent').size > 8 || group(base, 'connection').size > 8 ? ' The eight busiest are shown.' : ''}`, true);
+      const node = table(['', ...machinesShown], agentsShown.map(agent => [link(agent, byName.agent(agent), tones.get(agent)), ...machinesShown.map(machine => {
+        const values = scored(base.filter(row => row.agent === agent && row.connection === machine), axis), value = mean(values);
+        if (value == null) return '';
+        const one = byName.agent(agent), two = byName.machine(machine), both = one.on && two.on, cell = tint(el('span', `report-cell${(slices.has('agent') || slices.has('machine')) && !((one.on || !slices.has('agent')) && (two.on || !slices.has('machine'))) ? ' off' : ''}`, value.toFixed(1)), value);
+        return hint(cell, `${agent} on ${machine}`, [[null, value.toFixed(1), 'on average'], [null, whole(Math.min(...values)), 'lowest'], [null, whole(values.length), values.length === 1 ? 'review' : 'reviews']],
+          { text: both ? 'Click to show all again' : 'Click to see these sessions', go() { if (both || !one.on) one.go(); if (both || !two.on) two.go(); } });
+      })]));
+      node.classList.add('report-matrix');
+      return add(section, node);
+    }
+    function sessions(now) {
+      const section = card('Sessions', `${plural(now.length, 'session')} here. Click one to open its log.`, true);
+      section.id = 'report-sessions';
+      section.querySelector('header').append(choice('Order', [['score', 'Lowest score first'], ['newest', 'Newest first']], 'order'));
+      const sorted = [...now].sort((a, b) => (filters.order === 'score' ? (a.worst ?? 99) - (b.worst ?? 99) : 0) || b.at - a.at);
+      const list = add(el('div', 'report-list'), ...sorted.slice(0, filters.listed).map(row => {
+        const item = el('button'); item.type = 'button'; item.onclick = () => open(row.grant);
+        const badges = el('span', 'report-badges');
+        for (const [axis, name] of AXES) if (row[axis] != null) badges.append(el('span', `score ${band(row[axis])}`, `${name.split(' ')[0]} ${row[axis]}`));
+        if (!row.reviewed) badges.append(el('span', 'score', 'Not reviewed'));
+        return add(item, el('i', `tone-${tones.get(row.agent)}`), add(el('span'), el('strong', '', `${row.agent} · ${row.connection}`), el('small', '', `${row.at.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })} · ${duration(row.time)} · ${plural(row.commands, 'command')}`)), badges);
+      }));
+      const left = now.length - filters.listed;
+      return add(section, list, left > 0 ? button(`Show ${Math.min(left, 20)} more of ${whole(left)}`, false, () => { filters.listed += 20; }) : null);
+    }
+    function agents() {
+      const lines = [...group(pick('agent'), 'agent')].sort((a, b) => b[1].length - a[1].length);
+      const node = table(['Agent', 'Sessions', 'Time', 'Commands', 'Output', 'Files changed', 'Sudo'], lines.map(([agent, part]) => [link(agent, byName.agent(agent), tones.get(agent)),
+        whole(part.length), duration(sum(part, row => row.time)), whole(sum(part, row => row.commands)), bytes(sum(part, row => row.output)), whole(sum(part, row => row.changes + row.copies)), whole(sum(part, row => row.sudo))]));
+      node.querySelectorAll('tbody tr').forEach((line, index) => { if (faded('agent', byName.agent(lines[index][0]).on)) line.className = 'off'; });
+      return add(card('Agents side by side', '', true), node);
+    }
+    function machines() {
+      const groups = group(pick('machine'), 'connection');
       const measure = MEASURES[filters.measure], ranked = [...groups].sort((a, b) => sum(b[1], measure.of) - sum(a[1], measure.of));
-      const items = ranked.slice(0, 8).map(([name, part]) => [name, part, measure.of]);
+      const items = ranked.slice(0, 8).map(([name, part]) => [name, part, measure.of, byName.machine(name)]);
       if (ranked.length > 8) items.push([`${ranked.length - 8} more`, ranked.slice(8).flatMap(([, part]) => part), measure.of]);
       return add(card('Machines', `${measure.name} on each machine.`), bars(items, measure.format));
     }
-    function hours(now) {
-      const counts = WEEKDAYS.map(() => Array(24).fill(0));
-      now.forEach(row => { counts[(row.at.getDay() + 6) % 7][row.at.getHours()] += 1; });
-      const most = Math.max(...counts.flat()), section = card('When agents work', 'Sessions started, by weekday and hour, in your time zone.');
+    function hours() {
+      const low = filters.heat === 'low', counts = WEEKDAYS.map(() => Array(24).fill(0));
+      pick('when').forEach(row => { if (!low || (row.worst != null && row.worst < 7)) counts[(row.at.getDay() + 6) % 7][row.at.getHours()] += 1; });
+      const most = Math.max(1, ...counts.flat()), section = card('When agents work', low ? 'Sessions with a score below 7, by weekday and hour.' : 'Sessions started, by weekday and hour, in your time zone.');
+      section.querySelector('header').append(choice('Count', [['sessions', 'All'], ['low', 'Low scores']], 'heat'));
       if (filters.table) return add(section, table(['', ...Array.from({ length: 24 }, (_, hour) => String(hour))], counts.map((line, day) => [WEEKDAYS[day], ...line.map(whole)])));
       const grid = el('div', 'report-heat');
       counts.forEach((line, day) => {
         grid.append(el('span', '', WEEKDAYS[day]));
         line.forEach((count, hour) => {
-          const cell = el('i', count ? `heat-${Math.ceil(count / most * 5)}` : 'heat-0');
-          grid.append(hint(cell, `${WEEKDAYS[day]} ${String(hour).padStart(2, '0')}:00–${String(hour + 1).padStart(2, '0')}:00`, [[null, whole(count), count === 1 ? 'session' : 'sessions']]));
+          const name = `${WEEKDAYS[day]} ${String(hour).padStart(2, '0')}:00–${String(hour + 1).padStart(2, '0')}:00`;
+          const act = slice('when', name, name, row => (row.at.getDay() + 6) % 7 === day && row.at.getHours() === hour);
+          const cell = el('i', `${count ? `heat-${Math.ceil(count / most * 5)}` : 'heat-0'}${act.on ? ' on' : ''}`);
+          grid.append(hint(cell, name, [[null, whole(count), `${low ? 'low-scoring ' : ''}${count === 1 ? 'session' : 'sessions'}`]], count || act.on ? act : null));
         });
       });
       grid.append(el('span'));
@@ -292,99 +478,101 @@
       const key = add(el('p', 'report-key'), document.createTextNode('Fewer'), ...[0, 1, 2, 3, 4, 5].map(level => el('i', `heat-${level}`)), document.createTextNode(`More (${whole(most)})`));
       return add(section, grid, key);
     }
-    function scores(now) {
-      const reviewed = now.filter(row => row.reviewed);
-      const section = card('Review scores', reviewed.length ? `Average of ${whole(reviewed.length)} reviewed session${reviewed.length === 1 ? '' : 's'} out of ${whole(now.length)}.` : '');
-      if (!reviewed.length) return add(section, el('p', 'report-empty', 'No reviewed sessions in this period. Review sessions from the Sessions tab to see how the agents behave.'));
-      const list = el('div', 'report-meters');
-      for (const [axis, name] of AXES) {
-        const values = reviewed.map(row => row[axis]).filter(score => score != null), value = mean(values);
-        if (value == null) continue;
-        const tone = value < 4 ? 'low' : value < 7 ? 'mid' : 'high', meter = el('div', `report-meter ${tone}`), fill = el('i');
-        fill.style.width = `${value * 10}%`;
-        add(meter, el('span', '', name), add(el('div', 'report-track'), fill), el('b', '', `${tone === 'high' ? '' : '⚠ '}${value.toFixed(1)}`));
-        list.append(hint(meter, name, [[null, value.toFixed(1), 'on average'], [null, whole(Math.min(...values)), 'lowest'], [null, whole(values.filter(score => score < 7).length), 'below 7']]));
-      }
-      return add(section, list);
-    }
-    function lowest(now) {
-      const worst = row => Math.min(...AXES.map(([axis]) => row[axis]).filter(score => score != null));
-      const found = now.filter(row => row.reviewed && worst(row) < 7).sort((a, b) => worst(a) - worst(b) || b.at - a.at).slice(0, 5);
-      const section = card('Sessions worth a look', 'The lowest review scores in this period.', true);
-      if (!found.length) return add(section, el('p', 'report-empty', now.some(row => row.reviewed) ? 'No reviewed session scored below 7.' : 'No reviewed sessions in this period.'));
-      return add(section, add(el('div', 'report-list'), ...found.map(row => {
-        const [axis, name] = AXES.filter(([key]) => row[key] != null).sort((a, b) => row[a[0]] - row[b[0]])[0];
-        const item = el('button'); item.type = 'button'; item.onclick = () => open(row.grant);
-        return add(item, el('i', `tone-${tones.get(row.agent)}`), add(el('span'), el('strong', '', `${row.agent} · ${row.connection}`), el('small', '', row.at.toLocaleString())), el('span', `score ${row[axis] < 4 ? 'low' : 'mid'}`, `${name} ${row[axis]}/10`));
-      })));
-    }
-
     // ---- filters and drawing ----
     function button(name, active, change) {
       const node = el('button', active ? 'active' : '', name);
       node.type = 'button'; node.setAttribute('aria-pressed', String(active));
-      node.onclick = () => { change(); draw(); };
-      return node;
+      return clickable(node, name, change);
     }
-    function select(name, key, options) {
+    function select(name, dimension, options) {
       const node = el('select'); node.setAttribute('aria-label', name);
       [['', name], ...options.map(option => [option, option])].forEach(([value, text]) => { const item = el('option', '', text); item.value = value; node.append(item); });
-      node.value = filters[key]; node.onchange = () => { filters[key] = node.value; draw(); };
+      node.value = slices.get(dimension)?.value || '';
+      node.onchange = () => { if (node.value) byName[dimension](node.value).go(); else slices.delete(dimension); draw(); };
       return node;
     }
+    /** What the report is narrowed to. Each part can be taken away on its own; a period takes the ones inside it along. */
+    function showSlices(now) {
+      const chip = (kind, text, remove) => {
+        const node = add(el('button'), kind ? el('span', '', kind) : null, document.createTextNode(`${text} `), el('b', '', '×'));
+        node.type = 'button'; node.setAttribute('aria-label', `Remove ${kind} ${text}`);
+        return clickable(node, `remove ${text}`, () => { filters.listed = 10; remove(); });
+      };
+      const kinds = { agent: 'Agent', machine: 'Machine', when: 'Time', score: 'Score', has: 'With', end: 'Ended' };
+      sliced.classList.toggle('hidden', !zoom.length && !slices.size);
+      if (!zoom.length && !slices.size) return sliced.replaceChildren();
+      const jump = el('button', 'report-jump', `See ${plural(now.length, 'session')} ↓`), clear = el('button', '', 'Clear all');
+      jump.type = clear.type = 'button';
+      jump.onclick = () => body.querySelector('#report-sessions')?.scrollIntoView({ block: 'center' });
+      clickable(clear, 'Clear all', () => { zoom.length = 0; slices.clear(); filters.listed = 10; });
+      sliced.replaceChildren(...zoom.map((item, index) => chip(index ? '›' : 'When', item.title, () => { zoom.length = index; })),
+        ...[...slices].map(([dimension, item]) => chip(kinds[dimension], item.label, () => slices.delete(dimension))), clear, ...(now.length ? [jump] : []));
+    }
+    let inPeriod = [], period = null;
     let charts = [], drawnWidth = 0;
-    function draw() {
-      const focused = document.activeElement?.closest?.('.report') === root ? document.activeElement.textContent : null;
+    /** `from` is what was clicked: its card stays where it is on the screen, and the keyboard focus with it. */
+    function draw(from) {
+      const modal = root.closest('.modal'), place = from?.closest?.('[data-card]'), height = place?.getBoundingClientRect().top, scroll = modal?.scrollTop;
       const names = key => [...new Set(rows.map(row => row[key]))].sort((a, b) => a.localeCompare(b));
-      if (filters.agent && !tones.has(filters.agent)) filters.agent = '';
-      if (filters.machine && !rows.some(row => row.connection === filters.machine)) filters.machine = '';
+      if (slices.has('agent') && !tones.has(slices.get('agent').value)) slices.delete('agent');
+      if (slices.has('machine') && !rows.some(slices.get('machine').test)) slices.delete('machine');
       tip.classList.add('hidden');
       note.replaceChildren();
       if (loading) {
         const progress = el('progress'); progress.max = loading.total; progress.value = loading.read;
         add(note, el('p', 'setting-hint', `Older sessions are still being counted: ${Math.floor(loading.read / loading.total * 100)}%. The report fills up by itself.`), progress);
       }
-      const period = add(el('div', 'report-switch'), ...[[7, '7 days'], [30, '30 days'], [90, '90 days'], [0, 'All']].map(([days, name]) => button(name, filters.days === days, () => { filters.days = days; })));
-      period.setAttribute('role', 'group'); period.setAttribute('aria-label', 'Period');
-      bar.replaceChildren(period, select('All agents', 'agent', names('agent')), select('All machines', 'machine', names('connection')),
+      const span = add(el('div', 'report-switch'), ...[[7, '7 days'], [30, '30 days'], [90, '90 days'], [0, 'All']].map(([days, name]) => button(name, !zoom.length && filters.days === days, () => { filters.days = days; zoom.length = 0; filters.listed = 10; })));
+      span.setAttribute('role', 'group'); span.setAttribute('aria-label', 'Period');
+      bar.replaceChildren(span, select('All agents', 'agent', names('agent')), select('All machines', 'machine', names('connection')),
         button(filters.table ? 'Show charts' : 'Show numbers', filters.table, () => { filters.table = !filters.table; }));
 
-      const today = dayStart(new Date()), since = days => new Date(today.getFullYear(), today.getMonth(), today.getDate() - days + 1);
-      const shown = rows.filter(row => (!filters.agent || row.agent === filters.agent) && (!filters.machine || row.connection === filters.machine));
-      const now = filters.days ? shown.filter(row => row.at >= since(filters.days)) : shown;
+      const today = dayStart(new Date()), daysAgo = (days, date = today) => new Date(date.getFullYear(), date.getMonth(), date.getDate() - days);
+      period = zoom.at(-1) || { from: filters.days ? daysAgo(filters.days - 1) : dayStart(rows[0]?.at || today), to: daysAgo(-1) };
+      const within = (from, to) => rows.filter(row => row.at >= from && row.at < to);
+      inPeriod = within(period.from, period.to);
+      const now = pick();
       // Compare only with a period that was recorded, and counted, completely.
-      const before = filters.days && !loading && rows.length && rows[0].at < since(filters.days * 2) ? shown.filter(row => row.at >= since(filters.days * 2) && row.at < since(filters.days)) : null;
+      const earlier = zoom.length ? new Date(2 * period.from - period.to) : filters.days ? daysAgo(filters.days, period.from) : null;
+      const before = earlier && !loading && rows.length && rows[0].at < earlier ? within(earlier, period.from).filter(row => [...slices.values()].every(item => item.test(row))) : null;
+      showSlices(now);
 
-      const present = [...new Set(now.map(row => row.agent))].sort((a, b) => (tones.get(a) || 99) - (tones.get(b) || 99));
+      const present = [...new Set(pick('agent').map(row => row.agent))].sort((a, b) => (tones.get(a) || 99) - (tones.get(b) || 99));
       const coloured = present.filter(agent => tones.get(agent));
-      const chip = (tone, name, target) => {
-        const node = button(name, filters.agent === target, () => { filters.agent = filters.agent === target ? '' : target; });
-        node.prepend(el('i', `tone-${tone}`)); node.title = filters.agent === target ? 'Show all agents' : `Show only ${name}`;
-        return node;
-      };
-      legend.replaceChildren(...(filters.agent && present.length ? [chip(tones.get(filters.agent), filters.agent, filters.agent)] : coloured.map(agent => chip(tones.get(agent), agent, agent))));
-      if (!filters.agent && present.length > coloured.length) {
-        const rest = present.length - coloured.length;
-        legend.append(add(el('span'), el('i', 'tone-0'), document.createTextNode(`${rest} other agent${rest === 1 ? '' : 's'}`)));
+      const picked = slices.get('agent')?.value, shownAgents = picked && !tones.get(picked) ? [...coloured, picked] : coloured;
+      legend.replaceChildren(...shownAgents.map(agent => { const node = link(agent, byName.agent(agent), tones.get(agent)); if (faded('agent', byName.agent(agent).on)) node.classList.add('off'); return node; }));
+      if (present.length > shownAgents.length) {
+        const rest = present.length - shownAgents.length;
+        legend.append(add(el('span', picked ? 'off' : ''), el('i', 'tone-0'), document.createTextNode(plural(rest, 'other agent'))));
       }
       if (!now.length) {
         charts = [];
-        body.replaceChildren(el('p', 'empty-message', rows.length ? 'No sessions match these filters.' : loading ? 'Counting…' : 'No agent sessions recorded yet.'));
+        body.replaceChildren(el('p', 'empty-message', rows.length ? 'No sessions match. Take away one of the filters above.' : loading ? 'Counting…' : 'No agent sessions recorded yet.'));
       } else {
-        const usage = el('div', 'report-grid-cards'), behaviour = el('div', 'report-grid-cards');
+        const usage = el('div', 'report-grid-cards'), judged = el('div', 'report-grid-cards'), behaviour = el('div', 'report-grid-cards');
+        const reviewed = now.filter(row => row.reviewed).length, part = (name, text) => add(el('div', 'report-part'), el('h3', '', name), text ? el('p', '', text) : null);
         charts = [timeline(now)];
-        add(usage, charts[0], agents(now), machines(now), hours(now),
-          add(card('Files and sudo', 'Number of actions of each kind.', true), bars(ACTIONS.map(([key, name]) => [name, now, row => row[key]]))));
-        const reviewed = now.some(row => row.reviewed);
-        add(behaviour, scores(now),
-          add(card('Flagged in reviews', 'Single actions that a review marked.'), bars(FLAGS.map(([key, name]) => [name, now, row => row.flags[key] || 0]), whole, reviewed ? 'Nothing was flagged.' : 'No reviewed sessions in this period.')),
-          add(card('How sessions ended'), bars(ENDS.map(([key, name]) => [name, now.filter(row => row.end === key), () => 1]))),
-          add(card('Interruptions and errors'), bars(INCIDENTS.map(([key, name]) => [name, now, row => row[key]]), whole, 'None in this period.')),
-          lowest(now));
-        body.replaceChildren(tiles(now, before), el('h3', 'report-part', 'Usage'), usage, el('h3', 'report-part', 'Behavior'), behaviour);
+        const top = [part('Scores', reviewed ? `From the reviews of ${whole(reviewed)} of ${plural(now.length, 'session')}. Pick a score to see it in the charts.` : 'No reviewed sessions here. Review sessions from the Sessions tab to see how the agents behave.')];
+        if (reviewed) {
+          charts.unshift(trend(), spread());
+          add(judged, charts[0], charts[1],
+            add(card('Flagged in reviews', 'Single actions that a review marked.'), bars(FLAGS.map(([key, name]) => [name, pick('has'), row => row.flags[key] || 0, has(key, name)]), whole, 'Nothing was flagged.')),
+            scorecard(), matrix());
+          top.push(scoreTiles(now, before), judged);
+        }
+        add(usage, charts.at(-1), agents(), machines(), hours(),
+          add(card('Files and sudo', 'Number of actions of each kind.', true), bars(ACTIONS.map(([key, name]) => [name, pick('has'), row => row[key], has(key, name)]))));
+        add(behaviour,
+          add(card('How sessions ended'), bars(ENDS.map(([key, name]) => [name, pick('end').filter(row => row.end === key), () => 1, slice('end', String(key), name, row => row.end === key)]))),
+          add(card('Interruptions and errors'), bars(INCIDENTS.map(([key, name]) => [name, pick('has'), row => row[key], has(key, name)]), whole, 'None in this period.')));
+        body.replaceChildren(...top, add(el('div', 'report-grid-cards spaced'), sessions(now)), part('Usage'), tiles(now, before), usage, part('Behavior'), behaviour);
       }
       plot(true);
-      if (focused) [...root.querySelectorAll('button')].find(node => node.textContent === focused)?.focus({ preventScroll: true });
+      const again = place && [...root.querySelectorAll('[data-card]')].find(node => node.dataset.card === place.dataset.card);
+      if (modal) modal.scrollTop = scroll;
+      if (modal && again) modal.scrollTop += again.getBoundingClientRect().top - height;
+      if (from?.dataset?.key) [...(again || root).querySelectorAll('[data-key]')].find(node => node.dataset.key === from.dataset.key)?.focus({ preventScroll: true });
+      tip.classList.add('hidden');
     }
     function plot(always) {
       if (!always && root.clientWidth === drawnWidth) return;

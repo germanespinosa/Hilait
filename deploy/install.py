@@ -196,7 +196,7 @@ def wait_until_up(port: int, log) -> None:
     raise Stop(f" failed.\n{log()[-3000:]}")
 
 
-def show_link(log, address: str, where: str, port: int, desktop: bool, restart: str) -> None:
+def show_link(log, address: str, where: str, port: int, desktop: bool) -> None:
     token = None
     for _ in range(10):
         found = re.findall(r"#setup=([\w-]+)", log())
@@ -218,7 +218,7 @@ def show_link(log, address: str, where: str, port: int, desktop: bool, restart: 
     print(f"\n{'Then open' if where in ('tunnel', 'domain') else 'Open'} this link to create your passkey. It works once, for 15 minutes. Do not share it.\n\n  {link}\n")
     if where == "again":
         print(f"If you use your own domain, put it in front instead:\n\n  https://<your domain>/#setup={token}\n")
-    print(f"For a new link, restart Hilait: {restart}\n")
+    print("For a new link, run the installer again.\n")
     if where == "local" and desktop:
         webbrowser.open(link)
 
@@ -312,7 +312,7 @@ def update_service(ask: Ask, source: str, version: str) -> None:
             since = time.time()
             run(["systemctl", "restart", "hilait"], root=True)
             wait_until_up(port, journal(since))
-            show_link(journal(since), f"http://localhost:{port}", "again", port, False, "run the installer again")
+            show_link(journal(since), f"http://localhost:{port}", "again", port, False)
         return
     print("Updating keeps your settings and data. Open sessions close, and Hilait is locked until you sign in again.")
     if not ask.confirm(f"Update it to {version}?"):
@@ -439,7 +439,7 @@ def install_user(plan, ask: Ask, source: str, version: str) -> None:
     if plan.service:
         start_background(plan.port)
         add_to_path(ask)
-        show_link(background_log, plan.address, plan.where, plan.port, True, "run the installer again")
+        show_link(background_log, plan.address, plan.where, plan.port, True)
         print(f"Log: {LOG}")
         return
     now = add_to_path(ask)
@@ -464,7 +464,7 @@ def update_user(ask: Ask, source: str, version: str) -> None:
         print("That is the newest version.")
         if settings["background"] and ask.confirm(RESTART_QUESTION, False):
             start_background(settings["port"])
-            show_link(background_log, f"http://localhost:{settings['port']}", "local", settings["port"], True, "run the installer again")
+            show_link(background_log, f"http://localhost:{settings['port']}", "local", settings["port"], True)
         return
     print("Updating keeps your settings and data." + (" Open sessions close, and Hilait is locked until you sign in again."
                                                       if settings["background"] else " Stop Hilait first if it is running."))

@@ -798,8 +798,14 @@
     const invite=async()=>(await api('/api/passkeys/invite','POST',{})).token;
     $('#passkey-add-here').onclick=async()=>{try{showSetup(await invite(),false);}catch(error){toast(error.message,true);}};
     $('#passkey-add-elsewhere').onclick=async()=>{try{const key=await invite();
-      openModal(head('Add a passkey elsewhere','Open this link on the other device, or at another address of this Hilait server.')+`<form id="passkey-link-form"><label>Hilait address<input name="address" type="url" value="${escaped(location.origin)}" required></label><div class="code config-snippet" id="passkey-link"></div><p class="setting-hint">The link works once, for 15 minutes. Anyone who opens it can add a passkey and get full access, so send it only to yourself.</p><div class="actions"><button type="button" data-close>Close</button><button class="primary">Copy link</button></div></form>`,true);
-      const form=$('#passkey-link-form'),show=()=>{$('#passkey-link').textContent=form.address.value.trim().replace(/\/+$/,'')+'/#add='+key;};show();form.address.oninput=show;
+      openModal(head('Add a passkey elsewhere','Scan the code with your phone\'s camera, or open the link on another device.')+`<form id="passkey-link-form"><label>Hilait address<input name="address" type="url" value="${escaped(location.origin)}" required></label><div id="passkey-qr" class="qr-code"></div><p id="passkey-qr-hint" class="setting-hint"></p><div class="code config-snippet" id="passkey-link"></div><p class="setting-hint">The code and the link work once, for 15 minutes. Anyone who opens the link can add a passkey and get full access, so do not show or send it to anybody else.</p><div class="actions"><button type="button" data-close>Close</button><button class="primary">Copy link</button></div></form>`,true);
+      const form=$('#passkey-link-form'),show=()=>{
+        const address=form.address.value.trim().replace(/\/+$/,''),link=address+'/#add='+key,host=/^https?:\/\/([^/:]+)/i.exec(address)?.[1]?.toLowerCase();
+        const local=!host||host==='localhost'||host.endsWith('.localhost')||host==='127.0.0.1';  // means the phone itself, on a phone
+        $('#passkey-link').textContent=link;$('#passkey-qr').classList.toggle('hidden',local);
+        $('#passkey-qr').replaceChildren(...local?[]:[HilaitQR(link,'QR code with the link that adds a passkey')]);
+        $('#passkey-qr-hint').textContent=local?'A phone cannot open this address, so there is no code to scan. Enter the address that your phone uses for Hilait.':/\.ts\.net$/.test(host)?'The phone needs the Tailscale app, connected to your network.':'';
+      };show();form.address.oninput=show;
       form.onsubmit=async e=>{e.preventDefault();try{await navigator.clipboard.writeText($('#passkey-link').textContent);toast('Link copied');}catch(error){toast(error.message,true);}};
     }catch(error){toast(error.message,true);}};
     box.querySelectorAll('[data-remove-passkey]').forEach(button=>button.onclick=()=>confirmDialog('Remove '+button.dataset.name,'It can no longer open Hilait, and every other browser is signed out. Confirm with a passkey you are keeping.','Remove passkey',()=>api(`/api/passkeys/${encodeURIComponent(button.dataset.removePasskey)}/delete`,'POST',{}),()=>settings('passkeys')));

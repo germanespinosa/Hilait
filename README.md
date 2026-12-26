@@ -141,7 +141,7 @@ The package includes its terminal JavaScript and CSS. Node.js is needed only whe
 
 ### Passkeys
 
-**Settings → Passkeys** lists your passkeys. **Add a passkey on this device** adds one here; **Add from another device or address** creates a link that works once, for 15 minutes. The link gives full access to whoever opens it, so send it only to yourself. Use it also to add a passkey for a second address, such as a new domain, before you move.
+**Settings → Passkeys** lists your passkeys. **Add a passkey on this device** adds one here; **Add from another device or address** shows a QR code to scan with your phone's camera, and the same link to copy. They work once, for 15 minutes. The link gives full access to whoever opens it, so send it only to yourself. Use it also to add a passkey for a second address, such as a new domain, before you move.
 
 Some synced passkeys return a different unlock value on another device. If that happens, sign in once on the new device while Hilait is unlocked, and Hilait remembers that device.
 

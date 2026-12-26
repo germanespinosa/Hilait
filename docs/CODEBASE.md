@@ -39,7 +39,7 @@ Paramiko) with a vanilla-JS browser UI. One server process:
 
 ```
 pyproject.toml            Package metadata (hatchling), deps, `hilait` console script, pytest config
-package.json / build.mjs  esbuild bundle of xterm.js + addons and JetBrains Mono fonts (Node only needed to rebuild)
+package.json / build.mjs  esbuild bundles of xterm.js + addons and the QR code generator, and the fonts (Node only needed to rebuild)
 install.sh, install.ps1   One-line installers: find or offer Python 3.11+, then run deploy/install.py (from the repository copy or HILAIT_BASE)
 deploy/install.py         The installer (stdlib only): questions, venv, pip install of the newest release commit, Linux service / macOS LaunchAgent /
                           Windows Run key, `hilait` command, setup link. Running it again updates; `--uninstall` keeps the data.
@@ -82,17 +82,18 @@ src/hilait/
   ntfy.py          ntfy push for pending approvals and low review scores
   push.py          Browser Web Push: VAPID key, device subscriptions (push service allowlist), RFC 8291 encryption, event notifications
   tls.py           Persistent self-signed certificate for `--lan` HTTPS
-  static/          Browser UI (no framework, no build step except the xterm bundle)
+  static/          Browser UI (no framework, no build step except the files in vendor/)
     index.html     Main workspace shell (CSP: self only); {{VERSION}}/{{BUILD}} substituted by server
     app.js         Entire workspace UI (~100 KB IIFE): login, machines, sessions, settings dialogs, logs, reviews
     report.js      Report tab of the Logs window: filters, groups and draws the rows of /api/report (own SVG/HTML charts, no library)
     app.css, theme.css, theme.js   Styling and light/dark mode (theme.js runs before paint)
     terminal-entry.js  Source for vendor/xterm.js bundle; exposes window.HilaitTerminal(+Appearance)
+    qr-entry.js    Source for vendor/qr.js (qrcode-generator); exposes window.HilaitQR(text, label), an SVG drawn in the browser
     terminal.css   Terminal pane styling
     passkey.js     Shared WebAuthn helper: maps approval API calls to step-up actions, runs navigator.credentials
     reveal.js      Eye button for every password box on both pages (a MutationObserver finds new ones); shows typed text only
     approve.html/.js/.css  Mobile approval page opened from ntfy links (/approve/{grant_id})
-    vendor/        Built xterm.js + xterm.css (committed; rebuilt with `npm run build`)
+    vendor/        Built xterm.js + xterm.css and qr.js (committed; rebuilt with `npm run build`)
     fonts/         JetBrains Mono woff2 subsets (copied by build.mjs)
 
 tests/                    pytest (asyncio_mode=auto); real loopback SSH via asyncssh fixture

@@ -357,6 +357,8 @@ body.modal-open { overflow: hidden; }
 .transfer-upload { display: inline-flex; align-items: center; cursor: pointer; border: 1px solid var(--line); border-radius: var(--radius); }
 .login-card #passkey-login + p { margin-top: 14px; }
 
+.qr-code { width: min(240px, 100%); margin: 14px auto 6px; }
+.qr-code svg { display: block; width: 100%; border-radius: 10px; }
 .config-snippet { max-height: 220px; margin-top: 8px; overflow: auto; white-space: pre-wrap; word-break: break-all; user-select: all; }
 .client-tabs { flex-wrap: wrap; white-space: normal; overflow: visible; }
 .client-check { margin-top: 10px; }

@@ -19,6 +19,7 @@ const cspSafeXterm = {
 };
 
 await build({entryPoints:['src/hilait/static/terminal-entry.js'],bundle:true,minify:true,format:'iife',target:['es2022'],outfile:'src/hilait/static/vendor/xterm.js',plugins:[cspSafeXterm]});
+await build({entryPoints:['src/hilait/static/qr-entry.js'],bundle:true,minify:true,format:'iife',target:['es2022'],outfile:'src/hilait/static/vendor/qr.js'});
 await mkdir('src/hilait/static/fonts', {recursive:true});
 for (const subset of ['latin', 'latin-ext']) {
   for (const weight of [400, 700]) {

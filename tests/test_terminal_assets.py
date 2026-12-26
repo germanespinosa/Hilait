@@ -38,3 +38,13 @@ def test_connection_form_hides_unix_only_fields_for_windows():
     assert "$('#single-sudo').classList.toggle('hidden',tiered||windows)" in app
     assert "$('#account-setup').classList.toggle('hidden',windows)" in app
     assert "form.platform.onchange=updateTier" in app
+
+
+def test_passkey_link_has_a_qr_code_drawn_in_the_browser():
+    app = (STATIC / "app.js").read_text(encoding="utf-8")
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    assert "HilaitQR(link," in app and html.index("vendor/qr.js") < html.index("static/app.js")
+    bundle = (STATIC / "vendor" / "qr.js").read_text(encoding="utf-8")
+    assert "HilaitQR" in bundle, "Rebuild with `npm run build`."
+    # The link gives full access, so nothing may send it anywhere.
+    assert "fetch(" not in bundle and "XMLHttpRequest" not in bundle and "new Image" not in bundle

@@ -4,7 +4,7 @@
     {
       "version": "1.0.18",
       "date": "2026-12-26",
-      "commit": "",
+      "commit": "e000572d480faff46a4026b0dbae5d05676841f0",
       "notes": [
         "Adding a passkey from your phone is easier: \"Add from another device or address\" now shows a QR code. Scan it with the phone's camera and the right page opens. The code is drawn in your browser, so the link is not sent to any other service. Copying the link still works."
       ]

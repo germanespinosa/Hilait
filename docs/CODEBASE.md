@@ -6,7 +6,7 @@ lives, and the invariants that changes must preserve. The user-facing
 behaviour is documented in [README.md](../README.md); credential handling is
 documented in [CREDENTIAL_SECURITY.md](CREDENTIAL_SECURITY.md).
 
-*Last reviewed for package version **1.0.16** (passkey-only sign-in, vault, backups),
+*Last reviewed for package version **1.0.17** (passkey-only sign-in, vault, backups),
 2026-12-24.* Update this file
 whenever a change alters the architecture, an API, a stored file, or an
 invariant listed below.
@@ -622,6 +622,12 @@ model.
 
 ## 12. Front end
 
+* **The logs have their own page.** `GET /logs` serves `index.html` with `class="logs-page"` on the body: `logsPage` in app.js shows
+  the logs dialog as the whole page (it stays the scrolling element), skips `render()`, and ignores requests that the workspace
+  tab already shows. `openLogs()` opens or reuses that tab and hands over the session token through `sessionStorage`, never the
+  address. `logsAddress()` gives each view a fragment (`#report`, `#session=<id>`) and `showLogsView()` opens the one in the address.
+* **Printing the report:** `beforeprint` redraws it in light colours for the width of a page, `afterprint` restores it; the rest
+  is the `@media print` block in `app.css`. Phone rules for the report use `@media screen`, because paper is narrow too.
 * **Back from a session log:** `rememberLogs()` notes the list or report behind it with its scroll position and number of rows;
   `backToLogs()` opens that place again.
 * **Design tokens** live in `theme.css`: `--font-sans` (bundled Inter,

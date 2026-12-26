@@ -25,7 +25,8 @@ self.addEventListener('notificationclick', event => {
   event.waitUntil((async () => {
     const windows = await self.clients.matchAll({type: 'window', includeUncontrolled: true});
     for (const client of windows) {
-      if (new URL(client.url).origin !== self.location.origin) continue;
+      const page = new URL(client.url);
+      if (page.origin !== self.location.origin || page.pathname === '/logs') continue; // the logs tab has no request dialogs
       if ('navigate' in client && client.url !== target) await client.navigate(target).catch(() => {});
       return client.focus();
     }

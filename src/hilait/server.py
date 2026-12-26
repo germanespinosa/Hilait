@@ -463,8 +463,11 @@ def create_app(root: Path | None = None) -> FastAPI:
         return JSONResponse(status_code=400, content={"error": str(exc)})
 
     @app.get("/")
-    async def index():
+    @app.get("/logs")
+    async def index(request: Request):
         html = (STATIC / "index.html").read_text(encoding="utf-8").replace("{{VERSION}}", app.version).replace("{{BUILD}}", app.state.build)
+        if request.url.path == "/logs":  # the same page, showing only the session logs and the report
+            html = html.replace("<body>", '<body class="logs-page">')
         return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
     @app.get("/sw.js")

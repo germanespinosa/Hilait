@@ -212,6 +212,10 @@ Hilait encrypts audit records and links them with a SHA-256 hash chain. Each rec
 - **Usage:** sessions, session time, commands, and terminal output over time, an agent-by-agent comparison, machines, working hours (all sessions or only those with low scores), file actions, and sudo requests.
 - **Behavior:** how sessions ended, takeovers, and errors.
 
+**Print or PDF** prints the report as you see it, with the chosen period, filters, and listed sessions. To get a file, choose **Save as PDF** in the browser's print window. The file is not encrypted and names your agents and machines.
+
+The logs open in their own browser tab at `/logs`, or inside the page on a phone.
+
 Scores below 7 are marked as medium and below 4 as low. An average of only a few reviews says little, so check how many there are. **Show numbers** turns the charts into tables. Session time runs from the opening of the connection to its last activity, waiting included. Commands are the lines an agent sent to the terminal. Scores and flags cover reviewed sessions only. A session in which the agent did nothing, for example because it had moved on before you approved it, is never reviewed or scored. Deleted sessions disappear from the report too.
 
 #### Export the activity log

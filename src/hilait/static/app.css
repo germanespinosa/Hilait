@@ -580,7 +580,9 @@ input[type="file"]::file-selector-button { font: inherit; margin-right: 10px; pa
 .report-grid-cards.spaced, .report-tiles + .report-grid-cards { margin-top: 12px; }
 .report-badges { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; }
 #report-sessions > button { margin-top: 10px; }
-@media (max-width: 760px) {
+.report-title { display: none; }
+.report-filters > button ~ button { margin-left: 0; }
+@media screen and (max-width: 760px) {
   .report-scores { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .report-slices { top: 52px; }
   .report-list button { flex-wrap: wrap; }
@@ -592,4 +594,43 @@ input[type="file"]::file-selector-button { font: inherit; margin-right: 10px; pa
   .report-bar .report-track, .report-meter .report-track { grid-row: 2; grid-column: 1 / -1; }
   .report-filters select { flex: 1 1 130px; }
   .report-table th:first-child { position: sticky; left: 0; background: var(--pane); }
+}
+
+/* /logs: the session logs and the report as a page of their own. The dialog becomes the page and still does the scrolling. */
+.logs-page #build-info { display: none; }
+.logs-page .modal-backdrop { padding: 0; background: var(--panel); }
+.logs-page #modal.modal { width: 100%; height: 100dvh; max-height: none; padding-inline: max(clamp(16px, 3vw, 26px), calc((100% - 1280px) / 2)); border: 0; border-radius: 0; box-shadow: none; }
+.logs-page .modal-header [data-close] { display: none; }
+.logs-page .activity-transcript { max-height: none; }
+
+@media print {
+  @page { margin: 12mm; }
+  * { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+  html, body, body.modal-open { height: auto; overflow: visible; background: #fff; }
+  body.modal-open > :not(#modal-backdrop) { display: none !important; }
+  body.modal-open .modal-backdrop { position: static; display: block; padding: 0; background: none; }
+  body.modal-open #modal.modal { width: auto; height: auto; max-height: none; padding: 0; overflow: visible; background: none; border: 0; box-shadow: none; }
+  .modal-header { position: static; }
+  .modal-header button, .modal-tabs, #review-job, #logs-more, .activity-key, .report-modal .modal-header, .report-filters, .report-slices, .report-switch, .report-tip { display: none !important; }
+  .activity-transcript, .report-scroll { max-height: none; overflow: visible; }
+  .report { width: auto !important; }
+  .report-title { display: block; margin-bottom: 12px; }
+  .report-title p { margin: 4px 0 0; }
+  .report-card, .report-tile, .report-list button, .log-row { break-inside: avoid; }
+  #report-sessions { break-inside: auto; }
+  .report-part, .report-card header { break-after: avoid; }
+  .report-plot { width: 100%; height: auto; }
+  .report-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .report-scores { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .report-tile strong { font-size: 19px; }
+  .report-table { font-size: 10px; }
+  .report-table th, .report-table td { padding: 5px 6px; white-space: normal; }
+  .report-matrix td { padding: 2px; }
+  .report-cell { min-width: 0; padding: 3px 5px; }
+  .report-split { min-width: 60px; }
+  .report-spark { width: 80px; }
+  .report-bar { grid-template-columns: 42% minmax(0, 1fr) auto; }
+  .report-name { overflow: visible; white-space: normal; }
+  .report-list, .report-grid-cards.spaced { display: block; }
+  .report-list button { margin-bottom: 6px; }
 }

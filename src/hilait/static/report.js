@@ -96,9 +96,10 @@
     let rows = read(first), tones = palette(rows), loading = first.loading;
     root.className = 'report';
     const note = el('div'), bar = el('div', 'report-filters'), sliced = el('div', 'report-slices'), legend = el('div', 'report-agents'), body = el('div');
-    const tip = el('div', 'report-tip hidden');
+    const tip = el('div', 'report-tip hidden'), title = el('div', 'report-title');
+    let printing = false;
     tip.setAttribute('role', 'status');
-    add(root, note, bar, sliced, legend, body, tip);
+    add(root, title, note, bar, sliced, legend, body, tip);
 
     // ---- tooltip, for the pointer and for the keyboard ----
     function hint(node, title, lines, act) {
@@ -166,6 +167,7 @@
       return [...totals.values()].filter(entry => entry[2] > 0).sort((a, b) => (a[0] || 99) - (b[0] || 99));
     }
     function card(title, text, wide) {
+      if (printing) text = (text || '').replace(/\s*Click [^.]*\./g, '');
       const section = el('section', `report-card${wide ? ' wide' : ''}`);
       section.dataset.card = title;
       return add(section, add(el('header'), add(el('div'), el('h3', '', title), text ? el('p', '', text) : null)));
@@ -443,6 +445,7 @@
         return add(item, el('i', `tone-${tones.get(row.agent)}`), add(el('span'), el('strong', '', `${row.agent} · ${row.connection}`), el('small', '', `${row.at.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })} · ${duration(row.time)} · ${plural(row.commands, 'command')}`)), badges);
       }));
       const left = now.length - filters.listed;
+      if (printing && left > 0) return add(section, list, el('p', 'report-empty', `${whole(left)} more not listed.`));
       return add(section, list, left > 0 ? button(`Show ${Math.min(left, 20)} more of ${whole(left)}`, false, () => { filters.listed += 20; }) : null);
     }
     function agents() {
@@ -527,7 +530,7 @@
       const span = add(el('div', 'report-switch'), ...[[7, '7 days'], [30, '30 days'], [90, '90 days'], [0, 'All']].map(([days, name]) => button(name, !zoom.length && filters.days === days, () => { filters.days = days; zoom.length = 0; filters.listed = 10; })));
       span.setAttribute('role', 'group'); span.setAttribute('aria-label', 'Period');
       bar.replaceChildren(span, select('All agents', 'agent', names('agent')), select('All machines', 'machine', names('connection')),
-        button(filters.table ? 'Show charts' : 'Show numbers', filters.table, () => { filters.table = !filters.table; }));
+        button(filters.table ? 'Show charts' : 'Show numbers', filters.table, () => { filters.table = !filters.table; }), printButton);
 
       const today = dayStart(new Date()), daysAgo = (days, date = today) => new Date(date.getFullYear(), date.getMonth(), date.getDate() - days);
       period = zoom.at(-1) || { from: filters.days ? daysAgo(filters.days - 1) : dayStart(rows[0]?.at || today), to: daysAgo(-1) };
@@ -538,6 +541,9 @@
       const earlier = zoom.length ? new Date(2 * period.from - period.to) : filters.days ? daysAgo(filters.days, period.from) : null;
       const before = earlier && !loading && rows.length && rows[0].at < earlier ? within(earlier, period.from).filter(row => [...slices.values()].every(item => item.test(row))) : null;
       showSlices(now);
+      const date = at => at.toLocaleDateString(undefined, { dateStyle: 'medium' }), last = new Date(period.to - 1), days = date(period.from) === date(last) ? date(last) : `${date(period.from)} – ${date(last)}`;
+      title.replaceChildren(el('h2', '', 'Hilait agent report'), el('p', '', `${zoom.length ? `${zoom.at(-1).title}, ` : ''}${days}${slices.size ? ` · Only: ${[...slices.values()].map(item => item.label).join(', ')}` : ''}`),
+        el('p', '', `${plural(now.length, 'session')} · Created ${new Date().toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })} at ${location.host}`));
 
       const present = [...new Set(pick('agent').map(row => row.agent))].sort((a, b) => (tones.get(a) || 99) - (tones.get(b) || 99));
       const coloured = present.filter(agent => tones.get(agent));
@@ -554,7 +560,7 @@
         const usage = el('div', 'report-grid-cards'), judged = el('div', 'report-grid-cards'), behaviour = el('div', 'report-grid-cards');
         const reviewed = now.filter(row => row.reviewed).length, part = (name, text) => add(el('div', 'report-part'), el('h3', '', name), text ? el('p', '', text) : null);
         charts = [timeline(now)];
-        const top = [part('Scores', reviewed ? `From the reviews of ${whole(reviewed)} of ${plural(now.filter(row => !row.idle).length, 'session')} in which an agent did something. Pick a score to see it in the charts.` : 'No reviewed sessions here. Review sessions from the Sessions tab to see how the agents behave.')];
+        const top = [part('Scores', reviewed ? `From the reviews of ${whole(reviewed)} of ${plural(now.filter(row => !row.idle).length, 'session')} in which an agent did something. ${printing ? '' : 'Pick a score to see it in the charts.'}` : 'No reviewed sessions here. Review sessions from the Sessions tab to see how the agents behave.')];
         if (reviewed) {
           charts.unshift(trend(), spread());
           add(judged, charts[0], charts[1],
@@ -581,6 +587,27 @@
       drawnWidth = root.clientWidth;
       charts.forEach(chart => chart.draw?.());
     }
+    // Paper: light colours, no controls, and charts drawn for the width of a page. Also for the browser's own Print command.
+    const printButton = el('button', '', 'Print or PDF');
+    printButton.type = 'button'; printButton.title = 'Print this report, or choose “Save as PDF” in the print window';
+    printButton.onclick = () => window.print();
+    const page = document.documentElement, before = {};
+    const paper = on => {
+      if (!root.isConnected) { removeEventListener('beforeprint', start); removeEventListener('afterprint', end); return; }
+      if (on === printing) return;
+      printing = on;
+      if (on) {
+        Object.assign(before, { theme: page.dataset.theme, title: document.title });
+        const day = date => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+        document.title = `Hilait report ${day(period.from)} to ${day(new Date(period.to - 1))}`; // becomes the file name
+      } else document.title = before.title;
+      page.dataset.theme = on ? 'light' : before.theme;
+      root.style.width = on ? '700px' : '';
+      draw();
+    };
+    const start = () => paper(true), end = () => paper(false);
+    addEventListener('beforeprint', start);
+    addEventListener('afterprint', end);
     new ResizeObserver(() => { if (root.isConnected) plot(false); }).observe(root);
     async function follow() {
       if (!root.isConnected) return;

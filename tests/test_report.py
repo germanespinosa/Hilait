@@ -147,3 +147,10 @@ async def test_the_report_joins_counts_and_reviews(tmp_path, unlock):
 def test_the_report_page_never_builds_markup_from_names():
     script = (Path(server.__file__).parent / "static" / "report.js").read_text(encoding="utf-8")
     assert "innerHTML" not in script and "insertAdjacentHTML" not in script and "outerHTML" not in script
+
+
+async def test_the_logs_have_a_page_of_their_own(tmp_path):
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(tmp_path)), base_url="http://testserver") as client:
+        logs, workspace = await client.get("/logs"), await client.get("/")
+    assert logs.status_code == 200 and '<body class="logs-page">' in logs.text and logs.headers["cache-control"] == "no-store"
+    assert "logs-page" not in workspace.text and logs.headers["x-frame-options"] == workspace.headers["x-frame-options"]

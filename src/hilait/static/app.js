@@ -6,13 +6,14 @@
   const fileAccessChoices = [['None','No Hilait file tools'],['Remote','Remote file tools'],['LocalTransfers','Remote files and transfers via a Hilait transfer folder']];
   const fileAccessOptions = selected => fileAccessChoices.map(([value,label])=>`<option value="${value}" ${value===selected?'selected':''}>${label}</option>`).join('');
   const fileAccessDescription = scope => ({None:'Off — SSH commands remain available',Remote:'Remote files on this machine',LocalTransfers:'Remote files plus copies through a transfer folder Hilait creates for this agent and machine (Settings → File transfers)'})[scope] || scope;
+  const logsPage = document.body.classList.contains('logs-page'); // /logs: a tab with only the session logs and the report
   let token = sessionStorage.getItem('hilait-token') || '';
   const fragment = new URLSearchParams(location.hash.slice(1));
   // One-time link that adds a passkey: the first one (#setup=) or another (#add=).
   const linkToken = fragment.get('setup') || fragment.get('add') || '';
   // Notification links such as /#settings=agents open a settings tab after sign-in.
   let pendingSettingsTab = ['agents','authorizations','updates','passkeys','backup'].includes(fragment.get('settings')) ? fragment.get('settings') : null;
-  if (location.hash) history.replaceState(null, '', location.pathname);
+  if (location.hash && !logsPage) history.replaceState(null, '', location.pathname);
   let state = null, selectedProfile = null, selectedSession = null, terminal = null, terminalSocket = null, eventsSocket = null, currentFile = null, currentFilePath = '/', contextMenu = null;
   const authorizationFilters = {agent: '', machine: ''};
   let draggedMachine = null, dragPlaceholder = null, transferPath = '', transferTicket = 0;
@@ -34,8 +35,8 @@
   async function action(task, afterRefresh) { try { const result = await task(); await refresh(); await afterRefresh?.(result); } catch (error) { if (error.details?.fingerprint) { showHostKey(error.details, task); return; } toast(error.message, true); status(error.message); } }
   let modalReturnFocus = null;
   function openModal(markup, narrow = false, size = '') { const modal = $('#modal'); if ($('#modal-backdrop').classList.contains('hidden')) modalReturnFocus = document.activeElement; modal.innerHTML = markup; modal.className = 'modal' + (narrow ? ' narrow' : '') + (size ? ' ' + size : ''); modal.tabIndex = -1; $('#modal-backdrop').classList.remove('hidden'); document.body.classList.add('modal-open'); modal.scrollTop = 0; modal.querySelectorAll('[data-close]').forEach(button => button.addEventListener('click', closeModal)); requestAnimationFrame(() => { const field = modal.querySelector('input:not([type="hidden"]):not([type="checkbox"]), textarea'); (field && !matchMedia('(pointer: coarse)').matches ? field : modal).focus({preventScroll: true}); }); }
-  function closeModal() { $('#modal-backdrop').classList.add('hidden'); document.body.classList.remove('modal-open'); $('#modal').innerHTML = ''; modalReturnFocus?.focus(); modalReturnFocus = null; }
-  document.addEventListener('keydown', event => { if ($('#modal-backdrop').classList.contains('hidden')) return; if (event.key === 'Escape') { event.preventDefault(); closeModal(); return; } if (event.key !== 'Tab') return; const controls = [...$('#modal').querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href]')].filter(el => el.getClientRects().length); if (!controls.length) return; const first = controls[0], last = controls.at(-1); if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); } else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); } });
+  function closeModal() { if (logsPage) { leaveLogsDialog(); return; } $('#modal-backdrop').classList.add('hidden'); document.body.classList.remove('modal-open'); $('#modal').innerHTML = ''; modalReturnFocus?.focus(); modalReturnFocus = null; }
+  document.addEventListener('keydown', event => { if ($('#modal-backdrop').classList.contains('hidden')) return; if (event.key === 'Escape') { event.preventDefault(); closeModal(); return; } if (event.key !== 'Tab' || logsPage) return; const controls = [...$('#modal').querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href]')].filter(el => el.getClientRects().length); if (!controls.length) return; const first = controls[0], last = controls.at(-1); if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); } else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); } });
   function head(title, subtitle = '') { return `<div class="modal-header"><div><h2 id="modal-title">${escaped(title)}</h2>${subtitle ? `<p>${escaped(subtitle)}</p>` : ''}</div><button class="text-button" data-close aria-label="Close">×</button></div>`; }
   function confirmDialog(title, message, buttonLabel, task, after, refreshState=true, cancelLabel='Cancel') { openModal(head(title) + `<p class="confirm-copy">${escaped(message)}</p><div class="actions"><button data-close>${escaped(cancelLabel)}</button><button id="confirm-action" class="danger">${escaped(buttonLabel)}</button></div>`, true); $('#confirm-action').onclick = async () => { const button=$('#confirm-action');button.disabled=true;try{await task();closeModal();if(refreshState)await refresh();await after?.();}catch(error){toast(error.message,true);if(button.isConnected)button.disabled=false;} }; }
   function field(label, name, value = '', type = 'text', extra = '') { return `<label>${escaped(label)}<input name="${name}" type="${type}" value="${escaped(value)}" ${extra}></label>`; }
@@ -59,6 +60,7 @@
   document.addEventListener('click', event => { if (contextMenu && !contextMenu.contains(event.target)) { contextMenu.remove(); contextMenu = null; } });
 
   function render() {
+    if (logsPage) return;
     renderMachines(); renderOpenSessions(); renderSessions(); renderSelected();
     $('#workspace').dataset.view = selectedConnection() ? 'session' : state.profiles.length ? 'list' : 'welcome';
     const requestForm = $('#request-form');
@@ -917,9 +919,41 @@
     const view=$('#logs-report')?'report':$('#logs-list')?'sessions':null;
     if(view)logsPlace={view,grant,scroll:$('#modal').scrollTop,shown:$('#logs-list')?.children.length||0};
   }
-  function backToLogs(){const place=logsPlace;return place.view==='report'?showReport(place):showLogs(place);}
+  // The logs open in a tab of their own, which is reused. Phones and the installed app keep the window inside the page.
+  function openLogs(){
+    if(narrow()||(matchMedia('(display-mode: standalone)').matches&&matchMedia('(pointer: coarse)').matches))return action(showLogs);
+    const tab=window.open('','hilait-logs');
+    if(!tab)return action(showLogs);
+    let ready=false;
+    try{tab.sessionStorage.setItem('hilait-token',token);ready=tab.location.pathname==='/logs'&&!tab.document.querySelector('#modal-backdrop').classList.contains('hidden');}catch{}
+    if(!ready)tab.location.replace('/logs');
+    tab.focus();
+  }
+  /** In the logs tab, every view has its own address, so Reload, bookmarks and the browser's Back button work. */
+  function logsAddress(hash,title){
+    if(!logsPage)return;
+    document.title=title+' · Hilait';
+    if(location.hash!==hash)history.pushState({inside:true},'','/logs'+hash);
+  }
+  async function showLogsView(place){
+    const view=new URLSearchParams(location.hash.slice(1));
+    try{await (view.get('session')?showLogDetail(view.get('session')):view.has('report')?showReport(place):showLogs(place));}
+    catch(error){
+      if(error.status===401||error.status===423){await showSignIn();return;}
+      toast(error.message,true);
+      if(view.get('session')){history.replaceState(null,'','/logs');await showLogs();}
+    }
+  }
+  function leaveLogsDialog(){
+    if($('#logs-list')||$('#logs-report')||$('#log-detail'))return;
+    $('#modal').innerHTML='';setTimeout(()=>{if(!$('#modal').firstChild)showLogsView(logsPlace);});
+  }
+  if(logsPage)addEventListener('popstate',()=>showLogsView($('#log-detail')?logsPlace:undefined));
+  function backToLogs(){if(logsPage&&history.state?.inside){history.back();return;}return openPlace();}
+  function openPlace(){const place=logsPlace;return place.view==='report'?showReport(place):showLogs(place);}
   async function showReport(place){
     const first=await api('/api/report');
+    logsAddress('#report','Agent report');
     openModal(head('Agent session logs')+logTabs('report')+'<div id="logs-report"></div>',false,'tall report-modal');
     bindLogTabs();
     window.HilaitReport.show($('#logs-report'),first,{load:()=>api('/api/report'),open:grant=>action(()=>showLogDetail(grant))});
@@ -927,6 +961,7 @@
   }
   async function showLogs(place){
     const [first,job]=await Promise.all([api('/api/logs?limit='+Math.min(100,Math.max(25,place?.shown||0))),api('/api/review-all')]);
+    logsAddress('','Agent session logs');
     reviewJob=job;let page=first,busy=false;
     openModal(head('Agent session logs')+logTabs('sessions')+`<div id="review-job" data-pending="${page.pending??''}"></div>${state.activityProblems?.length?`<div class="review-status" role="alert"><strong>Part of the activity log is damaged or missing.</strong><ul>${state.activityProblems.map(item=>`<li>${escaped(item)}</li>`).join('')}</ul></div>`:''}<div id="logs-list"></div><div id="logs-more"></div>`, false, 'tall');
     bindLogTabs();
@@ -1102,6 +1137,8 @@
   async function showLogDetail(grantId, tab='activity'){
     rememberLogs(grantId);
     const detail=await api(`/api/logs/${grantId}`);
+    if(!detail.events.length)throw new Error('This session log no longer exists.');
+    logsAddress('#session='+grantId,'Agent session');
     const back=logsPlace.view==='report'?'Report':'Sessions';
     openModal(head('Agent session').replace('<div class="modal-header">',`<div class="modal-header"><button type="button" id="log-back" aria-label="Back to ${back.toLowerCase()}">← ${back}</button>`)+
       `<nav class="modal-tabs" aria-label="Session sections"><button type="button" data-tab="activity">Activity</button>${detail.review?'<button type="button" data-tab="review">Review</button>':''}<button type="button" data-tab="details">Details</button></nav><div id="log-detail"></div>`, false, 'tall');
@@ -1140,9 +1177,9 @@
     if(logRow(id)){markReviewing(id,'Reading the session…');try{const review=await api(`/api/review/${id}`,'POST',{}),box=$('#review-job');reviewFinished({grant:id,review});if(box&&!reviewJob?.running){box.dataset.pending=Math.max(0,box.dataset.pending-1);paintReviewJob();}status('Review complete');}catch(error){reviewFinished({grant:id,error:error.message});status('Review failed');}return;}
     rememberLogs(id);closeModal();status('Reviewing session…');try{await api(`/api/review/${id}`,'POST',{});await showLogDetail(id,'review');status('Review complete');}catch(error){status('Review failed: '+error.message);toast(error.message,true);}}
   async function exportLog(id){const response=await fetch(`/api/logs/${id}/export`,{headers:{Authorization:'Bearer '+token}});if(!response.ok){toast('Export failed',true);return;}const blob=await response.blob();const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=`hilait-${id}.json`;a.click();setTimeout(()=>URL.revokeObjectURL(url),5000);}
-  function deleteLog(id){confirmDialog('Delete session log','Its recorded evidence and review will be permanently removed.','Delete log',()=>api(`/api/logs/${id}`,'DELETE'),showLogs);}
+  function deleteLog(id){rememberLogs(id);confirmDialog('Delete session log','Its recorded evidence and review will be permanently removed.','Delete log',()=>api(`/api/logs/${id}`,'DELETE'),showLogs);}
 
-  function eventStream(){eventsSocket?.close();const socket=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws/events`);eventsSocket=socket;socket.onopen=()=>socket.send(JSON.stringify({type:'auth',token}));socket.onmessage=async event=>{const data=JSON.parse(event.data);if(data.type==='state'){state=data.state;render();return;}if(data.type==='review_progress'){onReviewProgress(data);return;}if(data.type==='review_job'){onReviewJob(data);return;}if(data.type==='sudo_request'){sudoModal(data.request);return;}await refresh();if(data.type==='agent_token_request') toast('Agent token request · Review in Settings → Agent Access');if(data.type.startsWith('agent_token_') && $('#modal .settings-nav button[data-tab="agents"]')?.classList.contains('active')) settingsTab('agents');if(data.type==='request'){const pending=state.grants.find(g=>g.access===data.grant.access&&g.state==='Pending');if(pending){shownRequests.add(pending.access);requestModal(pending);}}// On a phone only one pane shows, so never switch away from what the user is looking at; the session
+  function eventStream(){eventsSocket?.close();const socket=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws/events`);eventsSocket=socket;socket.onopen=()=>socket.send(JSON.stringify({type:'auth',token}));socket.onmessage=async event=>{const data=JSON.parse(event.data);if(data.type==='state'){state=data.state;render();return;}if(data.type==='review_progress'){onReviewProgress(data);return;}if(data.type==='review_job'){onReviewJob(data);return;}if(logsPage)return;if(data.type==='sudo_request'){sudoModal(data.request);return;}await refresh();if(data.type==='agent_token_request') toast('Agent token request · Review in Settings → Agent Access');if(data.type.startsWith('agent_token_') && $('#modal .settings-nav button[data-tab="agents"]')?.classList.contains('active')) settingsTab('agents');if(data.type==='request'){const pending=state.grants.find(g=>g.access===data.grant.access&&g.state==='Pending');if(pending){shownRequests.add(pending.access);requestModal(pending);}}// On a phone only one pane shows, so never switch away from what the user is looking at; the session
 // appears under Open sessions instead. Wider layouts keep following new sessions as before.
 const follow=(profile,session,label)=>{if(narrow()){if(session!==selectedSession)status(`${label} · see Open sessions`);return;}selectedProfile=profile;selectedSession=session;render();};
 if(data.type==='session_opened')follow(data.profile,data.session,'Session opened');if(data.type==='access'&&data.grant.state==='Approved'&&data.grant.session)follow(data.grant.profile,data.grant.session,`${data.grant.agent} connected to ${data.grant.connection}`);};socket.onclose=e=>{if(eventsSocket!==socket)return;if(e.code===4401){login();return;}setTimeout(()=>{if(token)eventStream();},2500);};}
@@ -1151,6 +1188,7 @@ if(data.type==='session_opened')follow(data.profile,data.session,'Session opened
   async function showSignIn(message=''){
     let mode=null;try{mode=await rawApi('/api/auth/mode');}catch(error){message=error.message;}
     const here=mode?.origins.includes(location.origin),supported=window.HilaitPasskey.supported(),button=$('#passkey-login');
+    if(logsPage){$('#modal-backdrop').classList.add('hidden');$('#modal').innerHTML='';}
     showPage('login');$('#login-error').textContent=message;button.classList.toggle('hidden',!(mode?.configured&&here&&supported));
     if(!mode)return;
     $('#login-title').textContent=!mode.configured?'Hilait is not set up yet':mode.locked?'Hilait is locked':'Sign in to Hilait';
@@ -1161,7 +1199,7 @@ if(data.type==='session_opened')follow(data.profile,data.session,'Session opened
   }
   async function login(){
     if(!token){await showSignIn();return;}
-    try{await refresh();showPage('workspace');eventStream();resumeUpdateWatch();if(pendingSettingsTab){const tab=pendingSettingsTab;pendingSettingsTab=null;settings(tab);}}
+    try{await refresh();if(logsPage){showPage('');eventStream();await showLogsView();return;}showPage('workspace');eventStream();resumeUpdateWatch();if(pendingSettingsTab){const tab=pendingSettingsTab;pendingSettingsTab=null;settings(tab);}}
     catch(error){await showSignIn(error.status===401||error.status===423?'':error.message);}
   }
   async function signedIn(session){token=session;sessionStorage.setItem('hilait-token',token);await login();}
@@ -1180,7 +1218,7 @@ if(data.type==='session_opened')follow(data.profile,data.session,'Session opened
   }
   $('#back-to-list').onclick=()=>{selectedSession=null;render();};
   $('#sign-out').onclick=async()=>{try{await rawApi('/api/auth/logout','POST',{});}catch{}sessionStorage.removeItem('hilait-token');token='';eventsSocket?.close();terminalSocket?.close();location.replace(location.pathname);};
-  $('#new-profile').onclick=()=>profileDialog();$('#welcome-new').onclick=()=>profileDialog();$('#open-settings').onclick=()=>settings();$('#open-logs').onclick=()=>action(showLogs);$('#backup-notice').onclick=()=>settings('passkeys');$('#welcome-restore').onclick=()=>settings('backup');
+  $('#new-profile').onclick=()=>profileDialog();$('#welcome-new').onclick=()=>profileDialog();$('#open-settings').onclick=()=>settings();$('#open-logs').onclick=openLogs;$('#backup-notice').onclick=()=>settings('passkeys');$('#welcome-restore').onclick=()=>settings('backup');
   $('#search-profiles').oninput=()=>state&&renderMachines();
   $('#terminal-close').onclick=()=>selectedSession&&disconnect(selectedSession);
   $('#sudo-password').onclick=typeSudoPassword;

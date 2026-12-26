@@ -20,12 +20,14 @@ curl -fsSL https://raw.githubusercontent.com/hilait-dev/hilait/main/install.sh |
 irm https://raw.githubusercontent.com/hilait-dev/hilait/main/install.ps1 | iex
 ```
 
-The installer looks for Python 3.11 or newer and offers to install it if it is missing. Then it asks when Hilait should run (always, or only when you start it), how you will open it, and which port to use. It shows what it is about to do before it changes anything, and ends with the link to create your passkey.
+The installer looks for Python 3.11 or newer and offers to install it if it is missing. Then it asks how you will open Hilait. Both ways work on all your devices, including approvals and notifications on your phone:
 
-| | Always | Only when you start it |
+| | What you need | Good for |
 | --- | --- | --- |
-| **Linux** | A systemd service with an account of its own. It starts with the computer. Needs `sudo` | The `hilait` command |
-| **macOS, Windows** | In the background, from when you sign in to the computer | The `hilait` command |
+| **[With Tailscale](#open-it-with-tailscale)** | The Tailscale app on your devices. Free for personal use | Your own computer or a server, only for your devices |
+| **At your own domain** | A domain, a reverse proxy and a trusted certificate | A server that you manage like your other services |
+
+It shows what it is about to do before it changes anything, and ends with the link to create your passkey. Hilait then runs in the background: on Linux as a systemd service with an account of its own (needs `sudo`), on macOS and Windows from when you sign in to the computer.
 
 Run the same command again to update; settings and data stay. To give the answers as options, or to remove Hilait and keep its data:
 
@@ -55,10 +57,7 @@ For a Linux service, [deploy/hilait.service](deploy/hilait.service) is the syste
 
 A new installation does nothing until you create a passkey. When it starts, Hilait prints a **one-time setup link** (in the terminal, or in `journalctl -u hilait` when it runs as a service). Open it within 15 minutes; restart Hilait to get a new one. Whoever opens that link first owns the server, so do not share it.
 
-Decide on the address first, because **a passkey works only at the address where you create it**, and browsers allow passkeys in just two places:
-
-* **`http://localhost:8765`**, on the server itself or through an SSH tunnel (`ssh -L 8765:localhost:8765 you@server`). `127.0.0.1` does not work.
-* **A domain name with a trusted certificate**, such as `https://hilait.example.com`, normally through a reverse proxy. An IP address or a self-signed certificate does not work.
+**A passkey works only at the address where you create it**, so open the link at the address you will keep: your Tailscale name, or your own domain. Browsers do not allow passkeys at an IP address or with a self-signed certificate.
 
 Setup asks for your fingerprint twice: once to create the passkey, once to check that it can unlock Hilait. That needs a passkey with the WebAuthn **PRF** extension. Current iCloud Keychain, Google Password Manager, Windows Hello (Windows 11 with the February 2026 update or later) and most recent FIDO2 security keys have it; Hilait tells you if yours does not.
 
@@ -70,6 +69,39 @@ hilait serve --lan         # HTTPS on all network interfaces, for a reverse prox
 ```
 
 `--lan` uses a self-signed certificate that stays the same across restarts, and prints its SHA-256 fingerprint so a proxy can verify it. Restrict who can reach that port.
+
+### Open it with Tailscale
+
+[Tailscale](https://tailscale.com) connects your own devices privately, at home and away. It gives the computer with Hilait a real name and a trusted certificate, without a domain, a reverse proxy or an open port. Its personal plan is free for non-commercial use.
+
+Choose **With Tailscale** in the installer. It checks that Tailscale is installed and signed in (and helps if it is not), then runs [`tailscale serve`](https://tailscale.com/docs/features/tailscale-serve), so Hilait opens at an address such as `https://my-pc.tail1234.ts.net`. The first time, Tailscale asks you to turn on HTTPS. Then install the Tailscale app on your phone, sign in to the same account, and open that address there.
+
+To add it to a Hilait that already runs in the background or as a service:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hilait-dev/hilait/main/install.sh | sh -s -- --tailscale
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/hilait-dev/hilait/main/install.ps1))) --tailscale
+```
+
+Passkeys you already have keep working at the old address. For the new one, open **Settings → Passkeys → Add from another device or address** and enter it there.
+
+* Hilait still listens only on this computer. Tailscale passes requests on, and decrypts them on this computer, not on its servers.
+* Every device your Tailscale network lets in can reach the sign-in page, so a passkey is still needed. Hilait ignores Tailscale's identity headers.
+* The computer's Tailscale name appears in the public certificate lists, as with any certificate. Rename the computer in Tailscale first if its name says too much, because your passkeys belong to the name.
+* The phone needs the Tailscale app connected to open Hilait. Do not use `tailscale funnel`: it would open Hilait to the internet.
+
+Hilait is an independent project, not affiliated with Tailscale.
+
+### Only on one computer
+
+For a test, `--localhost` installs Hilait without either of them. It then opens only at `http://localhost:8765` on that computer, or through an SSH tunnel (`ssh -L 8765:localhost:8765 you@server`); `127.0.0.1` does not work. Phones cannot open it, so there are no phone approvals or notifications. `--no-service` does the same, and Hilait runs only while you start it with `hilait`.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hilait-dev/hilait/main/install.sh | sh -s -- --localhost
+```
 
 ### Locked after every restart
 

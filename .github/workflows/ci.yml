@@ -48,11 +48,22 @@ jobs:
       - name: Always (Linux, macOS)
         if: runner.os != 'Windows'
         run: |
-          ./install.sh --yes --service --source "$PWD" | tee log
+          ./install.sh --yes --localhost --source "$PWD" | tee log
           grep -q 'http://localhost:8765/#setup=' log
           curl -fsS http://localhost:8765/health
           ./install.sh --yes --uninstall
           ! curl -fsS http://localhost:8765/health
+      - name: With Tailscale (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: |
+          printf '#!/bin/sh\nexec "%s" "%s" "$@"\n' "$(command -v python3)" "$PWD/tests/fake_tailscale.py" | sudo tee /usr/local/bin/tailscale >/dev/null
+          sudo chmod 755 /usr/local/bin/tailscale
+          ./install.sh --yes --tailscale --source "$PWD" | tee log
+          grep -q 'https://pc.tail1234.ts.net/#setup=' log
+          tailscale serve status --json | grep -q '127.0.0.1:8765'
+          ./install.sh --yes --uninstall
+          ! tailscale serve status --json | grep -q '127.0.0.1:8765'
+          sudo rm /usr/local/bin/tailscale
       - name: Newest release through the one-line command (Linux, macOS)
         if: runner.os != 'Windows'
         run: |
@@ -73,7 +84,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: |
-          .\install.ps1 --yes --service --source $PWD.Path
+          .\install.ps1 --yes --localhost --source $PWD.Path
           if ($LASTEXITCODE) { exit 1 }
           Invoke-RestMethod http://localhost:8765/health
           Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name Hilait
@@ -81,10 +92,31 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           try { Invoke-RestMethod http://localhost:8765/health; $up = $true } catch { $up = $false }
           if ($up) { throw 'still running' }
+      - name: With Tailscale (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $bin = New-Item -ItemType Directory "$env:RUNNER_TEMP\bin"
+          "@echo off`r`npython `"$PWD\tests\fake_tailscale.py`" %*" | Set-Content -Encoding ascii "$bin\tailscale.cmd"
+          $env:Path = "$bin;$env:Path"
+          $log = .\install.ps1 --yes --tailscale --source $PWD.Path
+          if ($LASTEXITCODE) { $log; exit 1 }
+          $log
+          if ("$log" -notmatch 'https://pc.tail1234.ts.net/#setup=') { throw 'no setup link' }
+          if ("$(tailscale serve status --json)" -notmatch '127.0.0.1:8765') { throw 'not shared' }
+          if ((Get-Content "$env:LOCALAPPDATA\Programs\Hilait\bin\hilait.cmd" -Raw) -notmatch 'https://pc.tail1234.ts.net') { throw 'the command opens another address' }
+          .\install.ps1 --yes --uninstall
+          if ($LASTEXITCODE) { exit 1 }
+          if ("$(tailscale serve status --json)" -match '127.0.0.1:8765') { throw 'still shared' }
       - name: One-line command (Windows)
         if: runner.os == 'Windows'
         shell: powershell
         run: |
-          irm "$env:HILAIT_BASE/install.ps1" | iex | Tee-Object -Variable output
-          if ("$output" -notmatch 'When should Hilait run') { throw 'the questions did not start' }
+          foreach ($wait in 2, 5, 15, 0) {  # GitHub is sometimes busy
+            try { $script = irm "$env:HILAIT_BASE/install.ps1"; break } catch { if (-not $wait) { throw }; Start-Sleep $wait }
+          }
+          $script | iex | Tee-Object -Variable output
+          if ("$output" -notmatch 'How will you open Hilait') { throw 'the questions did not start' }
+          $help = & ([scriptblock]::Create($script)) --help
+          if ("$help" -notmatch '--tailscale') { throw 'options do not arrive' }
           exit 0

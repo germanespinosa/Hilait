@@ -42,7 +42,10 @@ pyproject.toml            Package metadata (hatchling), deps, `hilait` console s
 package.json / build.mjs  esbuild bundle of xterm.js + addons and JetBrains Mono fonts (Node only needed to rebuild)
 install.sh, install.ps1   One-line installers: find or offer Python 3.11+, then run deploy/install.py (from the repository copy or HILAIT_BASE)
 deploy/install.py         The installer (stdlib only): questions, venv, pip install of the newest release commit, Linux service / macOS LaunchAgent /
-                          Windows Run key, `hilait` command, setup link. Running it again updates; `--uninstall` keeps the data
+                          Windows Run key, `hilait` command, setup link. Running it again updates; `--uninstall` keeps the data.
+                          It asks for one of two addresses: Tailscale or the owner's domain (localhost only with `--localhost`/`--no-service`).
+                          Tailscale: `tailscale serve --bg --https=<free port>` to
+                          127.0.0.1, so Hilait stays on loopback; never replaces a port that is already shared, never uses funnel
 deploy/hilait.service     Hardened systemd unit (dedicated user, sandboxing, no swap or core dumps); the installer rewrites its ExecStart
 docs/CREDENTIAL_SECURITY.md  Threat model, at-rest encryption table, limits
 docs/CODEBASE.md          This file
@@ -719,7 +722,7 @@ hilait serve --open          # local run on http://localhost:8765 (passkeys refu
   shows one bump per feature commit). `package.json`'s version is
   independent and unused at runtime.
 * CI runs on every push (Ubuntu/Windows/macOS × 3.11/3.12). Its `installer` job runs the real installers on all three
-  systems: manual and background installation, health check, and removal. `test_installer` covers the questions.
+  systems: manual and background installation, Tailscale (with `tests/fake_tailscale.py`), health check, and removal. `test_installer` covers the questions.
 
 ### Known issues at time of writing
 * Tests that create directories Hilait will validate must create them with

@@ -32,34 +32,94 @@ def answers(monkeypatch):
     return give
 
 
-def test_linux_service_questions(answers, monkeypatch):
+def test_own_domain(answers, monkeypatch):
     monkeypatch.setattr(install, "has_systemd", lambda: True)
-    monkeypatch.setattr(install, "LINUX", True)
-    plan = answers([], "1", "3", "192.168.1.5", "https://Hilait.Example.com/", "n", "8765", "80", "", "y")
+    plan = answers([], "3", "2", "192.168.1.5", "https://Hilait.Example.com/", "n", "8765", "80", "", "y")
     assert (plan.service, plan.address, plan.lan, plan.port, plan.updates) == (True, "https://hilait.example.com", True, 8766, True)
-    plan = answers([], "", "", "9000", "n")  # a server without a screen: a service, reached through a tunnel
-    assert (plan.service, plan.where, plan.address, plan.lan, plan.updates) == (True, "tunnel", "http://localhost:9000", False, False)
 
 
-def test_manual_start_asks_only_for_the_port(answers):
-    plan = answers(["--no-service"], "")
-    assert (plan.service, plan.port, plan.address, plan.lan) == (False, 8766, "http://localhost:8766", False)
+@pytest.fixture
+def tailnet(monkeypatch):
+    """A Tailscale that is signed in as pc.tail1234.ts.net. ``shares`` are the ports it already serves."""
+    monkeypatch.setattr(install, "has_systemd", lambda: True)
+    monkeypatch.setattr(install, "tailscale", lambda: "/usr/bin/tailscale")
+    state = {"shares": {}, "BackendState": "Running", "https": True}
+    ran = []
+
+    def answer(*arguments):
+        if arguments == ("status",):
+            return {"BackendState": state["BackendState"], "Self": {"DNSName": "PC.tail1234.ts.net."}}
+        return {"TCP": {str(port): {"HTTPS": True} for port in state["shares"]},
+                "Web": {f"pc.tail1234.ts.net:{port}": {"Handlers": {"/": {"Proxy": target}}} for port, target in state["shares"].items()}}
+
+    def change(*arguments):
+        ran.append(arguments)
+        if arguments[:2] == ("serve", "--bg") and state["https"]:
+            state["shares"][int(arguments[2].split("=")[1])] = arguments[3]
+        state["https"] = True  # the user accepts HTTPS after the first try
+        return 0
+    monkeypatch.setattr(install, "tailscale_json", answer)
+    monkeypatch.setattr(install, "tailscale_run", change)
+    return state, ran
+
+
+def test_tailscale_is_the_first_choice(answers, tailnet):
+    plan = answers([], "", "y")
+    assert (plan.service, plan.where, plan.address, plan.lan, plan.port) == (True, "tailscale", "https://pc.tail1234.ts.net", False, 8766)
+
+
+def test_tailscale_replaces_nothing_that_is_already_shared(answers, tailnet):
+    state, ran = tailnet
+    state["shares"] = {443: "http://127.0.0.1:3000", 8443: ""}
+    plan = answers(["--yes", "--tailscale"])
+    assert (plan.tailscale_port, plan.address) == (8444, "https://pc.tail1234.ts.net:8444")
+    state["shares"][8444] = "http://127.0.0.1:8766"
+    assert install.choose_tailscale_port(8766) == 8444  # running it again keeps the address
+    assert install.shared_with_tailscale(8766) == (8444, "https://pc.tail1234.ts.net:8444")
+    install.unshare(8766)
+    assert ran == [("serve", "--https=8444", "off")]
+
+
+def test_tailscale_waits_until_https_is_on(tailnet, monkeypatch, capsys):
+    state, ran = tailnet
+    monkeypatch.setattr(install.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(install.urllib.request.OpenerDirector, "open", lambda *a, **k: open(os.devnull))
+    state["https"] = False
+    monkeypatch.setattr("builtins.input", lambda prompt="": "y")
+    install.share_with_tailscale(install.Ask(False), 8766, 443, "https://pc.tail1234.ts.net")
+    assert ran == [("serve", "--bg", "--https=443", "http://127.0.0.1:8766")] * 2
+    assert "Tailscale has not turned it on yet" in capsys.readouterr().out
+    state.update(https=False, shares={})
+    with pytest.raises(install.Stop, match="To finish, run this"):
+        install.share_with_tailscale(install.Ask(True), 8766, 443, "https://pc.tail1234.ts.net")
+
+
+def test_tailscale_must_be_signed_in(answers, tailnet):
+    tailnet[0]["BackendState"] = "NeedsLogin"
+    with pytest.raises(install.Stop, match="tailscale up"):
+        answers(["--yes", "--tailscale"])
 
 
 def test_options_replace_the_questions(answers, monkeypatch):
     monkeypatch.setattr(install, "has_systemd", lambda: True)
-    plan = answers(["--yes", "--service", "--domain", "hilait.example.com", "--port", "9001"])
+    plan = answers(["--yes", "--domain", "hilait.example.com", "--port", "9001"])
     assert (plan.address, plan.port, plan.lan, plan.updates) == ("https://hilait.example.com", 9001, False, True)
+    plan = answers(["--yes", "--localhost"])
+    assert (plan.where, plan.address, plan.service) == ("local", "http://localhost:8766", True)
+    plan = answers(["--yes", "--no-service"])
+    assert (plan.where, plan.address, plan.service) == ("local", "http://localhost:8766", False)
     with pytest.raises(ValueError):
         answers(["--yes", "--no-service", "--port", "8765"])  # in use
+    for options in ([], ["--no-service", "--tailscale"], ["--tailscale", "--domain", "hilait.example.com"], ["--localhost", "--lan"]):
+        with pytest.raises(install.Stop):
+            answers(["--yes", *options])
 
 
 def test_no_service_without_systemd(answers, monkeypatch):
     for name, value in (("has_systemd", lambda: False), ("LINUX", True), ("MACOS", False), ("WINDOWS", False)):
         monkeypatch.setattr(install, name, value)
-    assert answers([], "").service is False
-    with pytest.raises(install.Stop):
-        answers(["--service"])
+    with pytest.raises(install.Stop, match="--no-service"):
+        answers([])
 
 
 def test_no_terminal_explains_the_options(monkeypatch):

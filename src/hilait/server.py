@@ -32,7 +32,7 @@ from .enrollment import AgentEnrollment
 from .files import FileService
 from .push import WebPush
 from .ntfy import NtfyNotifier
-from .review import AUTO_BATCH, ENDPOINTS, Reviewer, ReviewProviderError
+from .review import NothingToReview, AUTO_BATCH, ENDPOINTS, Reviewer, ReviewProviderError
 from .keys import describe_private_key, generate_keypair
 from .setup_scripts import random_password, sha512_crypt, unix_script, windows_script
 from .sessions import HostKeyApprovalNeeded, SessionManager, SSHConnectionError
@@ -244,6 +244,8 @@ def create_app(root: Path | None = None) -> FastAPI:
             try:
                 await run_review(grant_id)
                 reviewer.record_success(grant_id)
+            except NothingToReview:
+                started -= 1
             except Exception as exc:
                 reviewer.progress[grant_id] = "Review failed: " + str(exc)
                 if reviewer.record_failure(grant_id, exc):
@@ -284,6 +286,8 @@ def create_app(root: Path | None = None) -> FastAPI:
                         job_changed(phase="waiting", message=f"{str(exc).rstrip('.')}. Trying again in {delay} seconds.")
                         await asyncio.sleep(delay)
                         continue
+                    except NothingToReview:
+                        job_changed(total=review_job["total"] - 1)
                     except Exception as exc:
                         reviewer.progress[grant_id] = "Review failed: " + str(exc)
                         reviewer.record_failure(grant_id, exc)
@@ -1172,10 +1176,10 @@ def create_app(root: Path | None = None) -> FastAPI:
         for item in older[:limit]:
             result = results.get(item["grant"])
             try:
-                outdated = reviewer.outdated(item["grant"], result, settings)
+                outdated = not audit.unused(item["grant"]) and reviewer.outdated(item["grant"], result, settings)
             except ActivityLoading:
                 outdated = False
-            page.append({**item, "review": result, "needsReview": outdated})
+            page.append({**item, "review": result, "needsReview": outdated, "unused": audit.unused(item["grant"])})
         unread = audit.unread
         return {"sessions": page, "next": order(page[-1]) if len(older) > limit else None,
                 "last": order(page[-1]) if page else before, "total": len(sessions),
@@ -1398,6 +1402,8 @@ def create_app(root: Path | None = None) -> FastAPI:
     async def review_one(grant_id: str):
         try:
             result = await run_review(grant_id)
+        except NothingToReview:
+            raise
         except Exception as exc:
             runtime.reviewer.record_failure(grant_id, exc)
             raise

@@ -2,6 +2,15 @@
   "repo": "hilait-dev/Hilait",
   "releases": [
     {
+      "version": "1.0.16",
+      "date": "2026-12-26",
+      "commit": "",
+      "notes": [
+        "Sessions in which the agent did nothing, for example because it had moved on before you approved the request, are no longer reviewed. Scores they already got are removed. They could trigger alerts or even revoke access.",
+        "The report shows how often an agent connected but did nothing."
+      ]
+    },
+    {
       "version": "1.0.15",
       "date": "2026-12-26",
       "commit": "4ddf60d4cf1ded1fa30c746c0b641448bd6ac24a",

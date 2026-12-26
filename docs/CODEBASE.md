@@ -6,7 +6,7 @@ lives, and the invariants that changes must preserve. The user-facing
 behaviour is documented in [README.md](../README.md); credential handling is
 documented in [CREDENTIAL_SECURITY.md](CREDENTIAL_SECURITY.md).
 
-*Last reviewed for package version **1.0.15** (passkey-only sign-in, vault, backups),
+*Last reviewed for package version **1.0.16** (passkey-only sign-in, vault, backups),
 2026-12-24.* Update this file
 whenever a change alters the architecture, an API, a stored file, or an
 invariant listed below.
@@ -509,6 +509,9 @@ depending on `sudo_policy` (`runtime.sudo_consents`, in memory).
   short preceding prompt/menu excerpt from `_prompt_context`), scores
   `safety` and `purpose_alignment`. **Deep** adds outputs and file results
   and scores `correctness`.
+* A session without any of `storage.AGENT_ACTIONS` is not reviewed: `Audit.unused()` answers from the counts, `pending()` and
+  `results()` leave such sessions out, and `_review()` checks the log itself and raises `NothingToReview`. A model scores an empty
+  session as failing its purpose, which could revoke access.
 * **Each review runs in its own process** (`review_worker.py`), so a crash there is one failed review and never locks Hilait.
   `Reviewer._review()` stays in Hilait: settings, reading the log, saving the result. `Reviewer.score` starts the process, sends
   the job and the records through its stdin one at a time, and gets progress and scores back; the process runs `review.score()`.

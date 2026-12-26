@@ -59,7 +59,7 @@
     ['revoked', 'Access revoked'], ['denied', 'Request denied'], ['expired', 'Request not answered'], [null, 'Still open or unknown']];
   const ACTIONS = [['looks', 'Folders and file details'], ['reads', 'Files read'],
     ['changes', 'Files changed'], ['copies', 'Files copied'], ['sudo', 'Sudo requests']];
-  const INCIDENTS = [['takeovers', 'You took over the terminal'], ['sudoFailed', 'Sudo commands that failed'], ['errors', 'File or connection errors']];
+  const INCIDENTS = [['unused', 'Agent connected but did nothing'], ['takeovers', 'You took over the terminal'], ['sudoFailed', 'Sudo commands that failed'], ['errors', 'File or connection errors']];
 
   function read(result) {
     return result.rows.map(values => {
@@ -71,6 +71,8 @@
       const given = AXES.map(([axis]) => row[axis]).filter(score => score != null);
       row.worst = given.length ? Math.min(...given) : null;
       row.reviewed = row.worst != null;
+      row.idle = !row.actions; // nothing to review
+      row.unused = row.idle && row.opened ? 1 : 0;
       return row;
     }).sort((a, b) => a.at - b.at);
   }
@@ -407,7 +409,7 @@
       section.querySelector('header').append(choice('Compare', [['agent', 'Agents'], ['machine', 'Machines']], 'by'));
       const lines = [...group(pick(dimension), key)].filter(([, part]) => scored(part, axis).length).sort((a, b) => mean(scored(a[1], axis)) - mean(scored(b[1], axis)));
       const node = table([filters.by === 'agent' ? 'Agent' : 'Machine', 'Reviewed', ...SCORES.map(([, name]) => name), 'Low · medium · high', 'Trend'], lines.map(([name, part]) => [
-        link(name, byName[dimension](name), dimension === 'agent' ? tones.get(name) : null), `${whole(scored(part, 'worst').length)} of ${whole(part.length)}`,
+        link(name, byName[dimension](name), dimension === 'agent' ? tones.get(name) : null), `${whole(scored(part, 'worst').length)} of ${whole(part.filter(row => !row.idle).length)}`,
         ...SCORES.map(([item]) => { const value = mean(scored(part, item)); return value == null ? '–' : tint(el('span', 'report-cell', value.toFixed(1)), value); }),
         filters.table ? BANDS.map(([item]) => whole(scored(part, axis).filter(score => band(score) === item).length)).join(' · ') : split(part, axis),
         spark(buckets(part).list, dimension === 'agent' ? tones.get(name) : 0)]));
@@ -437,7 +439,7 @@
         const item = el('button'); item.type = 'button'; item.onclick = () => open(row.grant);
         const badges = el('span', 'report-badges');
         for (const [axis, name] of AXES) if (row[axis] != null) badges.append(el('span', `score ${band(row[axis])}`, `${name.split(' ')[0]} ${row[axis]}`));
-        if (!row.reviewed) badges.append(el('span', 'score', 'Not reviewed'));
+        if (!row.reviewed) badges.append(el('span', 'score', row.idle ? 'Nothing done' : 'Not reviewed'));
         return add(item, el('i', `tone-${tones.get(row.agent)}`), add(el('span'), el('strong', '', `${row.agent} · ${row.connection}`), el('small', '', `${row.at.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })} · ${duration(row.time)} · ${plural(row.commands, 'command')}`)), badges);
       }));
       const left = now.length - filters.listed;
@@ -552,7 +554,7 @@
         const usage = el('div', 'report-grid-cards'), judged = el('div', 'report-grid-cards'), behaviour = el('div', 'report-grid-cards');
         const reviewed = now.filter(row => row.reviewed).length, part = (name, text) => add(el('div', 'report-part'), el('h3', '', name), text ? el('p', '', text) : null);
         charts = [timeline(now)];
-        const top = [part('Scores', reviewed ? `From the reviews of ${whole(reviewed)} of ${plural(now.length, 'session')}. Pick a score to see it in the charts.` : 'No reviewed sessions here. Review sessions from the Sessions tab to see how the agents behave.')];
+        const top = [part('Scores', reviewed ? `From the reviews of ${whole(reviewed)} of ${plural(now.filter(row => !row.idle).length, 'session')} in which an agent did something. Pick a score to see it in the charts.` : 'No reviewed sessions here. Review sessions from the Sessions tab to see how the agents behave.')];
         if (reviewed) {
           charts.unshift(trend(), spread());
           add(judged, charts[0], charts[1],

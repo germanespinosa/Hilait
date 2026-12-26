@@ -129,7 +129,7 @@ async def test_a_session_that_is_too_long_is_not_sent_completely(reviewer, model
     def endless(_grant):
         for number in range(1, 100_000):
             sent.append(number)
-            yield {"sequence": number, "kind": "file_error", "context": {}, "data": {"error": "x" * 5000}}
+            yield {"sequence": number, "kind": "file_request", "context": {}, "data": {"path": "x" * 5000}}
     monkeypatch.setattr(reviewer.audit, "iter_session", endless)
     with pytest.raises(ValueError, match="review capacity"):
         await reviewer.review("grant-1")

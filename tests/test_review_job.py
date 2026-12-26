@@ -157,3 +157,46 @@ def test_a_session_too_long_to_review_is_not_read_to_its_end(tmp_path, monkeypat
     settings = reviewer.settings()
     grown = {"level": settings["review_level"], "provider": settings["provider"], "model": settings["model"], "through": 1}
     assert reviewer.outdated("long", grown, settings)
+
+
+async def test_a_session_in_which_the_agent_did_nothing_is_not_reviewed(job):
+    client, runtime, _, _ = job
+    context = {"grant": "idle", "agent": "Ada", "agentId": "a", "connection": "Box 9"}
+    for kind, data in (("access_requested", {"purpose": "Check the disk"}), ("session_opened", {}), ("terminal_output", {"base64": "JCA="})):
+        runtime.audit.write(kind, context, data)
+    asked = []
+
+    async def fake_model(settings, evidence, prompt, update):
+        asked.append(evidence)
+        return json.dumps(SCORES)
+    review_module.call_model, real = fake_model, review_module.call_model
+    try:
+        assert "idle" not in runtime.reviewer.pending()
+        refused = await client.post("/api/review/idle", json={})
+        assert refused.status_code == 400 and "did nothing" in refused.json()["error"]
+        assert runtime.reviewer.provider_ready() and not runtime.reviewer.grant_backoff
+        await client.post("/api/review-all")
+        state = await finish(client)
+        assert (state["done"], state["failed"], state["total"]) == (3, 0, 3) and len(asked) == 3
+        # A score from before 1.0.16 disappears, and is gone from the file after the next review.
+        saved = runtime.store.read_secure("reviews.enc", {})
+        runtime.store.write_secure("reviews.enc", {**saved, "idle": {**saved["g1"], "purpose_alignment": 1}})
+        page = {item["grant"]: item for item in (await client.get("/api/logs")).json()["sessions"]}
+        assert page["idle"]["review"] is None and page["idle"]["unused"] and not page["idle"]["needsReview"]
+        assert (await client.get("/api/logs/idle")).json()["review"] is None
+        # Once the agent does something, the session counts again.
+        runtime.audit.write("terminal_input_sent", context, {"base64": "bHM="})
+        assert "idle" in runtime.reviewer.pending()
+        assert (await client.post("/api/review/idle", json={})).status_code == 200
+    finally:
+        review_module.call_model = real
+
+
+async def test_empty_sessions_are_skipped_while_older_sessions_are_still_being_counted(job, monkeypatch):
+    client, runtime, _, _ = job
+    runtime.audit.write("access_requested", {"grant": "idle", "agent": "Ada", "agentId": "a", "connection": "Box"}, {"purpose": "x"})
+    monkeypatch.setattr(runtime.audit, "unused", lambda grant: False)  # not known yet
+    assert "idle" in runtime.reviewer.pending()
+    await client.post("/api/review-all")
+    state = await finish(client)
+    assert (state["done"], state["failed"], state["total"], state["error"]) == (3, 0, 3, None)

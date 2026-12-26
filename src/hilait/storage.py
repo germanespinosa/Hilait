@@ -253,8 +253,10 @@ def _missing(what: str) -> Any:
 ABOUT_SESSIONS = {"activity_reviewed", "review_access_revoked"}
 INDEX_VERSION = 3  # raise it when _summarize changes; summaries are then made again from a few records each
 
-STATS_VERSION = 1  # raise it when _tally changes: every record is then counted again in the background
-STATS = ("commands", "output", "reads", "looks", "changes", "copies", "sudo", "sudoFailed", "errors", "takeovers")
+# What an agent does in a session. Without any of these there is nothing to review.
+AGENT_ACTIONS = {"terminal_input_sent", "sudo_requested", "file_request", "copy_completed"}
+STATS_VERSION = 2  # raise it when _tally changes: every record is then counted again in the background
+STATS = ("actions", "commands", "output", "reads", "looks", "changes", "copies", "sudo", "sudoFailed", "errors", "takeovers")
 
 
 class ActivityLoading(RuntimeError):
@@ -715,6 +717,7 @@ class Audit:
         stats = summary.setdefault("stats", {name: 0 for name in STATS} | {"start": None, "opened": None, "end": None})
         kind, utc = record["kind"], record["utc"]
         data = record["data"] if isinstance(record["data"], dict) else {}
+        stats["actions"] += kind in AGENT_ACTIONS
         if kind == "access_requested":
             stats["start"] = utc
         elif kind == "session_opened":
@@ -747,16 +750,27 @@ class Audit:
             if end and stats["end"] != "idle":
                 stats["end"] = end
 
+    def _counted(self, grant_id: str) -> bool:
+        """Whether every record of the session is in its counts."""
+        if self._gaps and grant_id not in self._begun:
+            return False
+        return not self._uncounted or min(self._grants[grant_id]) > self._uncounted[-1][1]
+
+    def unused(self, grant_id: str) -> bool:
+        """The agent did nothing in this session, as far as is known without reading it (False while it is being counted)."""
+        with self.lock:
+            stats = self._summaries.get(grant_id, {}).get("stats")
+            return bool(stats) and not stats["actions"] and self._counted(grant_id)
+
     def statistics(self) -> dict:
         """Counts per session for the reports, without reading any record. Sessions not counted completely are left out."""
         with self.lock:
-            pending = max((high for _, high in self._uncounted), default=0)
             sessions = []
             for grant, summary in self._summaries.items():
                 stats, last = summary.get("stats"), summary.get("lastUtc")
                 if not stats or not last:
                     continue
-                if (self._gaps and grant not in self._begun) or (pending and min(self._grants[grant]) <= pending):
+                if not self._counted(grant):
                     continue
                 sessions.append({**stats, "grant": grant, "agent": summary.get("agent"), "connection": summary.get("connection"),
                                  "start": stats["start"] or stats["opened"] or last, "last": last})

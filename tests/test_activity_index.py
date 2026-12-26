@@ -21,7 +21,7 @@ def short_logs_count_as_long(monkeypatch):
 
 def fill(audit, count, start=0):
     for number in range(start, start + count):
-        audit.write("event", {"grant": f"g{number % 5}"} if number % 7 else {}, {"number": number})
+        audit.write("terminal_input_sent", {"grant": f"g{number % 5}"} if number % 7 else {}, {"number": number})
 
 
 def indexed(audit):
@@ -58,7 +58,7 @@ def session(audit, number):
     context = {"grant": f"s{number}", "agent": "Ada", "connection": f"Box {number}"}
     audit.write("access_requested", context, {"purpose": f"job {number}"})
     for part in range(8):
-        audit.write("terminal_output", context, {"part": part})
+        audit.write("terminal_output" if part else "terminal_input_sent", context, {"part": part})
     audit.write("session_closed", context, {})
 
 

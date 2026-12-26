@@ -125,3 +125,18 @@ def test_shell_script_finds_no_old_python(tmp_path):
     result = subprocess.run(["sh", str(ROOT / "install.sh")], capture_output=True, text=True, stdin=subprocess.DEVNULL,
                             start_new_session=True, env={**os.environ, "HILAIT_PYTHON": str(old)})
     assert result.returncode == 1 and "This computer has 3.9" in result.stdout
+
+
+def test_downloads_are_tried_again(monkeypatch):
+    calls = []
+
+    def busy(url, timeout):
+        calls.append(url)
+        raise OSError("HTTP Error 503")
+    monkeypatch.setenv("HILAIT_BASE", "https://example.com")
+    monkeypatch.setattr(install.urllib.request, "urlopen", busy)
+    monkeypatch.setattr(install.shutil, "which", lambda name: None)
+    monkeypatch.setattr(install.time, "sleep", lambda seconds: None)
+    with pytest.raises(install.Stop, match="503"):
+        install.fetch("releases.json")
+    assert len(calls) == 4

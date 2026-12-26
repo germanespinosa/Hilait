@@ -49,7 +49,10 @@
     $folder = Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetRandomFileName())
     New-Item -ItemType Directory $folder | Out-Null
     try {
-        Invoke-WebRequest "$base/deploy/install.py" -OutFile "$folder\install.py" -UseBasicParsing
+        foreach ($wait in 1, 3, 6, 0) {  # GitHub is sometimes busy for a moment
+            try { Invoke-WebRequest "$base/deploy/install.py" -OutFile "$folder\install.py" -UseBasicParsing; break }
+            catch { if (-not $wait) { throw }; Start-Sleep $wait }
+        }
         $env:HILAIT_BASE = $base
         & $python "$folder\install.py" @args
     } finally { Remove-Item -Recurse -Force $folder -ErrorAction SilentlyContinue }

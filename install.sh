@@ -30,7 +30,7 @@ main() {
 fail() { printf '\n%s\n' "$1" >&2; exit 1; }
 
 download() {
-  if command -v curl >/dev/null 2>&1; then curl -fsSL -o "$2" "$1"
+  if command -v curl >/dev/null 2>&1; then curl -fsSL --retry 4 -o "$2" "$1"
   elif command -v wget >/dev/null 2>&1; then wget -qO "$2" "$1"
   else fail "Install curl first."; fi
 }

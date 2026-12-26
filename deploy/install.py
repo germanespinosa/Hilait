@@ -141,14 +141,17 @@ def fetch(path: str) -> str:
     if "HILAIT_BASE" not in os.environ and local.is_file():
         return local.read_text(encoding="utf-8")
     url = f"{BASE}/{path}"
-    try:
-        with urllib.request.urlopen(url, timeout=30) as response:
-            return response.read().decode("utf-8")
-    except OSError as exc:  # Python from python.org has no certificates on macOS until the user adds them
+    for wait in (1, 3, 6, 0):  # GitHub is sometimes busy for a moment
+        try:
+            with urllib.request.urlopen(url, timeout=30) as response:
+                return response.read().decode("utf-8")
+        except OSError as exc:  # Python from python.org has no certificates on macOS until the user adds them
+            problem = exc
         result = subprocess.run(["curl", "-fsSL", url], capture_output=True) if shutil.which("curl") else None
-        if result is None or result.returncode:
-            raise Stop(f"Could not download {url}: {exc}")
-        return result.stdout.decode("utf-8")
+        if result and result.returncode == 0:
+            return result.stdout.decode("utf-8")
+        time.sleep(wait)
+    raise Stop(f"Could not download {url}: {problem}")
 
 
 def latest() -> tuple[str, str]:

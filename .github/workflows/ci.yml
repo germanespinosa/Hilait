@@ -56,7 +56,7 @@ jobs:
       - name: Newest release through the one-line command (Linux, macOS)
         if: runner.os != 'Windows'
         run: |
-          curl -fsSL "$HILAIT_BASE/install.sh" | sh -s -- --yes --no-service --no-start
+          curl -fsSL --retry 5 "$HILAIT_BASE/install.sh" | sh -s -- --yes --no-service --no-start
           ~/.local/bin/hilait --help
       - name: Only when started (Windows)
         if: runner.os == 'Windows'
